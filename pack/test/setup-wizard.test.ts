@@ -7,11 +7,14 @@ import {
   runSetupWizard,
   SetupWizard,
   stepIndicator,
+  transitionBody,
   type SetupStep,
   type StepDefinition,
   type StepHost,
   type WizardOutcome,
+  type WizardTheme,
 } from "../lib/setup-wizard.ts";
+import { SPLASH_MS, SPLASH_SETTLED_MS } from "../lib/splash.ts";
 import {
   importHeadline,
   importStep,
@@ -110,8 +113,52 @@ test("a step frame fills the screen exactly and keeps the keys on the last row",
 test("the step indicator marks done, current and upcoming steps, and shrinks when narrow", () => {
   const labels = ["API key", "Model", "Import", "Ready"];
   const states = ["done", "current", "skipped", "todo"] as const;
-  assert.equal(stepIndicator(labels, states, theme, 80), "✓ API key ── ● Model ── – Import ── ○ Ready");
+  assert.equal(stepIndicator(labels, states, theme, 80), "✓ API key ━━ ● Model ── – Import ── ○ Ready");
   assert.equal(stepIndicator(labels, states, theme, 20), "● Model");
+});
+
+test("dissolve draws an optional scan-line at the wipe frontier", () => {
+  const from = Array.from({ length: 10 }, () => "old");
+  const to = Array.from({ length: 10 }, () => "new");
+  const scan = "───";
+  assert.deepEqual(dissolve(from, to, 0, 10, scan), from);
+  assert.deepEqual(dissolve(from, to, 1, 10, scan), to);
+  const mid = dissolve(from, to, 0.5, 10, scan);
+  const frontier = mid.indexOf(scan);
+  assert.ok(frontier > 0 && frontier < 9, "scan-line sits at the frontier");
+  assert.ok(mid.slice(0, frontier).every((row) => row === "new"), "rows above the frontier are the new frame");
+  assert.ok(mid.slice(frontier + 1).every((row) => row === "old"), "rows below the frontier are the old frame");
+});
+
+test("transitionBody sweeps only the step body while keeping header and footer chrome anchored", () => {
+  const from = ["H0-old", "H1-old", "B0-old", "B1-old", "B2-old", "B3-old", "F0-old", "F1-old"];
+  const to = ["H0-new", "H1-new", "B0-new", "B1-new", "B2-new", "B3-new", "F0-new", "F1-new"];
+  const start = transitionBody(from, to, 0, 2, 6);
+  assert.deepEqual(start.slice(0, 2), ["H0-new", "H1-new"]);
+  assert.deepEqual(start.slice(2, 6), ["B0-old", "B1-old", "B2-old", "B3-old"]);
+  assert.deepEqual(start.slice(6), ["F0-new", "F1-new"]);
+  const mid = transitionBody(from, to, 0.5, 2, 6);
+  assert.deepEqual(mid.slice(0, 2), ["H0-new", "H1-new"]);
+  assert.deepEqual(mid.slice(6), ["F0-new", "F1-new"]);
+  assert.ok(mid.slice(2, 6).includes("B0-new") && mid.slice(2, 6).includes("B3-old"));
+  assert.deepEqual(transitionBody(from, to, 1, 2, 6), to);
+});
+
+test("renderFrame adapts the wordmark palette between dark and light themes", () => {
+  const base = {
+    width: 80,
+    height: 20,
+    labels: ["API key", "Ready"],
+    states: ["current", "todo"] as const,
+    title: "Connect to NusaGate",
+    hints: "enter continue · esc skip",
+    body: () => ["body"],
+  };
+  const dark = renderFrame({ ...base, theme: { ...theme, appearance: "dark" } });
+  const light = renderFrame({ ...base, theme: { ...theme, appearance: "light" } });
+  assert.deepEqual(plain(dark), plain(light), "visible layout matches in both themes");
+  assert.notEqual(dark[1], light[1], "wordmark ANSI colours adapt to light vs dark appearance");
+  assert.match(plain(dark)[1]!, /◆ NusaCode setup/);
 });
 
 test("the dissolve starts on the old frame and ends on the new one", () => {
@@ -177,6 +224,26 @@ test("the splash moves on by itself when its time is up", async () => {
   const { wizard } = makeWizard([simpleStep("a", [])], { splash: true, splashMs: 30 });
   await sleep(120);
   assert.equal(wizard.currentStep, 0);
+  wizard.dispose();
+});
+
+test("SetupWizard keeps repainting during the settled splash hold so the orbiting glint never freezes", async () => {
+  let clock = 0;
+  const { wizard, renders } = makeWizard([simpleStep("a", [])], {
+    splash: true,
+    splashMs: SPLASH_MS,
+    tickMs: 5,
+    now: () => clock,
+  });
+  clock = SPLASH_SETTLED_MS + 100;
+  const settledA = wizard.render(80);
+  const before = renders();
+  await sleep(30);
+  assert.equal(wizard.currentStep, -1, "still in splash hold before splashMs");
+  assert.ok(renders() > before, "ticks continue requesting renders during the settled hold");
+  clock = SPLASH_SETTLED_MS + 450;
+  const settledB = wizard.render(80);
+  assert.notDeepEqual(settledA, settledB, "orbiting glint keeps moving across the settled splash");
   wizard.dispose();
 });
 
@@ -619,4 +686,111 @@ test("the summary names the language NusaCode is in", (t) => {
     { tone: "success", text: "NusaCode memakai Bahasa Indonesia" },
     { tone: "success", text: "Terhubung ke NusaGate · saldo Rp 5.000" },
   ]);
+});
+
+function taggedTheme(appearance: "dark" | "light" = "dark"): WizardTheme {
+  return {
+    appearance,
+    getColorMode: () => "truecolor",
+    fg: (color, text) => `<fg:${color}>${text}</fg>`,
+    bold: (text) => `<b>${text}</b>`,
+    bg: (color, text) => `<bg:${color}>${text}</bg>`,
+    getBgAnsi: (color) => `[bg:${color}]`,
+  };
+}
+
+test("active list rows use selectedBg across language, key, model, and import steps", (t) => {
+  t.after(() => setLocale("en"));
+  const host: StepHost = { theme: taggedTheme(), requestRender: () => {}, finish: () => {}, now: () => 0 };
+
+  const lang = languageStep({ languages: LANGUAGES, current: "en", fallback: "en", preview: () => {}, save: () => null, onChosen: () => {} }).create(host);
+  const langRows = lang.render(60, 10);
+  assert.ok(langRows[0]!.includes("<bg:selectedBg>"), "active language row is highlighted");
+  assert.ok(!langRows[1]!.includes("<bg:selectedBg>"), "inactive language row is not highlighted");
+
+  const key = keyStep({ existingKey: "nsk_existing_key_9876", dashboardUrl: "https://nusagate.com", verify: async () => ({ status: "ok" }), save: async () => null, onOutcome: () => {} }).create(host);
+  const keyRows = key.render(60, 10);
+  assert.ok(keyRows[2]!.includes("<bg:selectedBg>"), "active key choice is highlighted");
+  assert.ok(!keyRows[3]!.includes("<bg:selectedBg>"), "inactive key choice is not highlighted");
+
+  const model = modelStep({ skip: () => false, models: () => MODELS, currentId: () => "deepseek-v4.1-flash", select: async () => true, onChosen: () => {} }).create(host);
+  const modelRows = model.render(84, 15);
+  assert.ok(modelRows.some((r) => r.includes("<fg:borderMuted>─")), "header hairline rule is drawn");
+  assert.ok(modelRows.some((r) => r.includes("DeepSeek V4.1 Flash") && r.includes("<bg:selectedBg>")), "active model row is highlighted");
+  assert.ok(modelRows.some((r) => r.includes("Kimi K3") && !r.includes("<bg:selectedBg>")), "inactive model row is not highlighted");
+
+  const imp = importStep({ sources: [{ label: "Claude Code", skills: ["alpha"], instructions: "CLAUDE.md" }], run: () => [], onImported: () => {} }).create(host);
+  const impRows = imp.render(70, 15);
+  assert.ok(impRows[0]!.includes("<bg:selectedBg>"), "focused import source is highlighted");
+  assert.ok(impRows.some((r) => r.includes("<fg:border>│ </fg>")), "focused import details use a left accent bar");
+});
+
+test("key input border reflects live state, keeps exact box alignment, and animates a luminous spinner while checking", async () => {
+  const plainHost: StepHost = { theme, requestRender: () => {}, finish: () => {}, now: () => 0 };
+  const aligned = keyStep({
+    existingKey: null,
+    dashboardUrl: "https://nusagate.com",
+    verify: async () => ({ status: "ok" }),
+    save: async () => null,
+    onOutcome: () => {},
+  }).create(plainHost);
+  for (const width of [12, 14, 60]) {
+    const box = plain(aligned.render(width, 10).slice(0, 3));
+    assert.equal(box[0]!.length, width, `top border matches boxWidth ${width}`);
+    assert.equal(box[1]!.length, width, `middle row matches boxWidth ${width}`);
+    assert.equal(box[2]!.length, width, `bottom border matches boxWidth ${width}`);
+  }
+
+  let resolveCheck!: (check: KeyCheck) => void;
+  const host: StepHost = { theme: taggedTheme(), requestRender: () => {}, finish: () => {}, now: () => 160 };
+  const step = keyStep({
+    existingKey: null,
+    dashboardUrl: "https://nusagate.com",
+    verify: () => new Promise<KeyCheck>((resolve) => (resolveCheck = resolve)),
+    save: async () => null,
+    onOutcome: () => {},
+  }).create(host);
+
+  const initial = step.render(60, 10);
+  assert.ok(initial[0]!.includes("╭─ "), "top border carries the API key label");
+  assert.ok(initial[0]!.includes("API key"));
+  assert.ok(initial[0]!.includes("<fg:accent>╭─ </fg>"), "input state uses accent border");
+
+  step.handleInput(ENTER);
+  assert.ok(step.render(60, 10)[0]!.includes("<fg:error>╭─ </fg>"), "error state switches border to error");
+
+  step.handleInput("\x1b[200~nsk_live_secret_1234\x1b[201~");
+  step.handleInput(ENTER);
+  const checking = step.render(60, 10);
+  assert.ok(checking[0]!.includes("<fg:accent>╭─ </fg>"), "checking state uses accent border");
+  assert.match(checking[1]!, /\x1b\[38;2;/, "checking box renders luminous OKLCH spinner");
+  assert.match(checking[checking.length - 1]!, /\x1b\[38;2;/, "checking status line renders luminous OKLCH spinner");
+
+  resolveCheck({ status: "ok", balanceIdr: 25_000 });
+  await sleep(0);
+  assert.ok(step.render(60, 10)[0]!.includes("<fg:success>╭─ </fg>"), "accepted state switches border to success");
+
+  const warnStep = keyStep({
+    existingKey: null,
+    dashboardUrl: "https://nusagate.com",
+    verify: async () => ({ status: "unreachable" }),
+    save: async () => null,
+    onOutcome: () => {},
+  }).create(host);
+  warnStep.handleInput("\x1b[200~nsk_live_secret_1234\x1b[201~");
+  warnStep.handleInput(ENTER);
+  await sleep(0);
+  assert.ok(warnStep.render(60, 10)[0]!.includes("<fg:warning>╭─ </fg>"), "unreachable state switches border to warning");
+});
+
+test("ready step draws a hairline divider and accents slash commands in tips", () => {
+  let clock = 0;
+  const host: StepHost = { theme: taggedTheme(), requestRender: () => {}, finish: () => {}, now: () => clock };
+  const step = readyStep(() => ({ key: { kind: "existing" }, model: null, imports: null })).create(host);
+  clock = 2_000;
+  const rendered = step.render(70, 20).join("\n");
+  assert.ok(rendered.includes("<fg:borderMuted>─"), "hairline separates summary from tips");
+  assert.ok(rendered.includes("<fg:accent>/usage</fg>"), "accents /usage");
+  assert.ok(rendered.includes("<fg:accent>/undo</fg>"), "accents /undo");
+  assert.ok(rendered.includes("<fg:accent>/setup</fg>"), "accents /setup");
 });

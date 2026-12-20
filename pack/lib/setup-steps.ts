@@ -12,6 +12,7 @@
 import { decodeKittyPrintable, Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { messages } from "./i18n.ts";
 import { idr, USD_IDR, usd } from "./money.ts";
+import { highlightRow, themeAppearance, toolSpinnerFrame } from "./palette.ts";
 import type { SetupStep, StepDefinition, StepHost } from "./setup-wizard.ts";
 
 const m = messages(
@@ -62,6 +63,7 @@ const m = messages(
     "model.filter": "Filter:",
     "model.matches": "{shown} of {total}",
     "model.noMatch": "No model matches that filter.",
+    "model.above": "↑ {count} more",
     "model.more": "↓ {count} more",
     "model.switching": "Switching to {name}…",
     "model.failed": "Couldn't switch to {name}.",
@@ -154,6 +156,7 @@ const m = messages(
     "model.filter": "Saring:",
     "model.matches": "{shown} dari {total}",
     "model.noMatch": "Tidak ada model yang cocok.",
+    "model.above": "↑ {count} lagi",
     "model.more": "↓ {count} lagi",
     "model.switching": "Mengganti ke {name}…",
     "model.failed": "Gagal mengganti ke {name}.",
@@ -201,7 +204,6 @@ const m = messages(
   },
 );
 
-const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_MS = 80;
 /** How long a success line stays up before the step moves on by itself. */
 const ACCEPTED_HOLD_MS = 900;
@@ -220,7 +222,7 @@ export function maskKey(key: string): string {
 }
 
 function spinner(host: StepHost): string {
-  return SPINNER[Math.floor(host.now() / SPINNER_MS) % SPINNER.length]!;
+  return toolSpinnerFrame(Math.floor(host.now() / SPINNER_MS), host.theme.getColorMode(), themeAppearance(host.theme));
 }
 
 /** A printable character typed at the keyboard, or null for keys and escape sequences. */
@@ -238,7 +240,7 @@ function fit(text: string, width: number): string {
 
 /** A pick list row: `❯ label` when highlighted, two spaces otherwise. */
 function pointer(active: boolean, host: StepHost): string {
-  return active ? host.theme.fg("accent", "❯ ") : "  ";
+  return active ? host.theme.bold(host.theme.fg("accent", "❯ ")) : "  ";
 }
 
 // ── Language ────────────────────────────────────────────────────────────────
@@ -311,8 +313,9 @@ class LanguageStep implements SetupStep {
     const lines = this.options.languages.map((language, i) => {
       const active = i === this.cursor;
       const label = fit(language.label, labelWidth);
-      const tag = language.id === this.options.current ? t.fg("success", `  ${m("current")}`) : "";
-      const row = `${pointer(active, this.host)}${active ? t.bold(t.fg("accent", label)) : label}   ${t.fg(active ? "muted" : "dim", language.sample)}${tag}`;
+      const tag = language.id === this.options.current ? `  ${t.fg("success", m("current"))}` : "";
+      const row = `${pointer(active, this.host)}${active ? t.bold(t.fg("accent", label)) : t.fg("text", label)}   ${t.fg(active ? "muted" : "dim", language.sample)}${tag}`;
+      if (active) return highlightRow(row, width, t);
       return visibleWidth(row) > width ? truncateToWidth(row, width, "…") : row;
     });
     if (this.error) lines.push("", t.fg("error", `✗ ${this.error}`));
@@ -542,25 +545,33 @@ class KeyStep implements SetupStep {
     this.host.requestRender();
   }
 
-  render(width: number): string[] {
+  render(width: number, maxLines = 20): string[] {
     const t = this.host.theme;
     if (this.mode === "choose") {
-      const label = (choice: KeyChoice): string =>
+      const describeChoice = (choice: KeyChoice): { label: string; detail: string } =>
         choice === "keep"
-          ? `${m("key.keep")}  ${t.fg("dim", maskKey(this.options.existingKey ?? ""))}`
+          ? { label: m("key.keep"), detail: maskKey(this.options.existingKey ?? "") }
           : choice === "browser"
-            ? m("key.browser")
-            : m(this.options.existingKey ? "key.replace" : "key.paste");
+            ? { label: m("key.browser"), detail: "" }
+            : { label: m(this.options.existingKey ? "key.replace" : "key.paste"), detail: "" };
       const lines = [
         ...(this.options.existingKey ? [t.fg("success", m("key.have")), ""] : []),
-        ...this.choices().map((choice, i) => `${pointer(i === this.cursor, this.host)}${i === this.cursor ? t.bold(label(choice)) : label(choice)}`),
+        ...this.choices().map((choice, i) => {
+          const { label, detail } = describeChoice(choice);
+          const active = i === this.cursor;
+          const main = active ? t.bold(t.fg("accent", label)) : t.fg("text", label);
+          const suffix = detail ? `  ${t.fg(active ? "muted" : "dim", detail)}` : "";
+          const row = `${pointer(active, this.host)}${main}${suffix}`;
+          if (active) return highlightRow(row, width, t);
+          return visibleWidth(row) > width ? truncateToWidth(row, width, "…") : row;
+        }),
       ];
       if (this.error) lines.push("", t.fg("error", `✗ ${this.error}`));
       else if (!this.options.existingKey) lines.push("", t.fg("dim", m("key.noKey", { url: this.options.dashboardUrl })));
       return lines;
     }
     if (this.mode === "browser") {
-      const lines = [t.fg("accent", `${spinner(this.host)} ${m("key.waitingBrowser")}`)];
+      const lines = [`${spinner(this.host)} ${t.fg("accent", m("key.waitingBrowser"))}`];
       if (this.browserUrl) {
         // The URL is longer than most terminals are wide: cut it into lines so it copies whole.
         const room = Math.max(1, width);
@@ -575,17 +586,31 @@ class KeyStep implements SetupStep {
     const masked = maskKey(value);
     // The mask caps a key at 32 columns, so the box never has to scroll it.
     let content: string;
-    if (this.mode === "checking") content = `${t.fg("accent", spinner(this.host))} ${t.fg("muted", masked)}`;
+    if (this.mode === "checking") content = `${spinner(this.host)} ${t.fg("muted", masked)}`;
     else if (this.mode === "accepted") content = t.fg("muted", masked);
     else if (value) content = `${masked}\x1b[7m \x1b[27m`;
     else content = `\x1b[7m \x1b[27m${t.fg("dim", "nsk_…")}`;
-    const border = (s: string): string => t.fg(this.mode === "input" ? "accent" : "dim", s);
+    const borderTone = this.error
+      ? "error"
+      : this.mode === "accepted" && this.notice
+        ? this.notice.tone
+        : this.mode === "input" || this.mode === "checking"
+          ? "accent"
+          : "dim";
+    const border = (s: string): string => t.fg(borderTone, s);
+    const label = m("key.label");
+    const labelFill = boxWidth - 5 - visibleWidth(label);
+    const topBorder =
+      labelFill >= 1
+        ? `${border("╭─ ")}${t.fg(borderTone === "accent" ? "muted" : borderTone, label)}${border(` ${"─".repeat(labelFill)}╮`)}`
+        : border(`╭${"─".repeat(boxWidth - 2)}╮`);
     const lines = [
-      border(`╭${"─".repeat(boxWidth - 2)}╮`),
+      topBorder,
       `${border("│")} ${fit(content, inner)} ${border("│")}`,
       border(`╰${"─".repeat(boxWidth - 2)}╯`),
     ];
-    if (this.mode === "checking") lines.push(t.fg("accent", `${spinner(this.host)} ${m("key.checking")}`));
+    if (maxLines >= 5) lines.push("");
+    if (this.mode === "checking") lines.push(`${spinner(this.host)} ${t.fg("accent", m("key.checking"))}`);
     else if (this.notice) lines.push(t.fg(this.notice.tone, this.notice.text));
     else if (this.error) lines.push(t.fg("error", `✗ ${this.error}`));
     else lines.push(t.fg("dim", m("key.noKey", { url: this.options.dashboardUrl })));
@@ -771,18 +796,19 @@ class ModelStep implements SetupStep {
     const note = `${m("model.prices")}${table.dollars ? m("model.dollars", { rate: idr(USD_IDR) }) : ""}`;
     lines.push(
       this.filter
-        ? `${t.fg("muted", m("model.filter"))} ${this.filter}${t.fg("dim", `  ${m("model.matches", { shown: list.length, total: this.all.length })}`)}`
+        ? `${t.fg("muted", m("model.filter"))} ${t.bold(t.fg("accent", this.filter))}${t.fg("dim", `  ${m("model.matches", { shown: list.length, total: this.all.length })}`)}`
         : t.fg("muted", note),
     );
     lines.push("");
     const status = this.busy || this.error ? 2 : 0;
-    // Column titles take a row, and the "more" line another.
-    const rows = Math.max(3, maxLines - lines.length - 2 - status);
+    // Column titles, hairline rule, and the "more" line take three rows.
+    const rows = Math.max(3, maxLines - lines.length - 3 - status);
     if (this.cursor < this.scroll) this.scroll = this.cursor;
     if (this.cursor >= this.scroll + rows) this.scroll = this.cursor - rows + 1;
     this.scroll = Math.max(0, Math.min(this.scroll, Math.max(0, list.length - rows)));
 
     lines.push(t.fg("dim", `  ${table.header}`));
+    lines.push(t.fg("borderMuted", "─".repeat(Math.max(1, width))));
     if (list.length === 0) lines.push(t.fg("dim", `  ${m("model.noMatch")}`));
     for (const [offset, model] of list.slice(this.scroll, this.scroll + rows).entries()) {
       const i = this.scroll + offset;
@@ -792,13 +818,20 @@ class ModelStep implements SetupStep {
         ...(model.vision ? [t.fg("accent", m("model.vision"))] : []),
         ...(model.id === this.current ? [t.fg("success", m("current"))] : []),
       ].join(" ");
-      let row = `${pointer(active, this.host)}${active ? t.bold(t.fg("accent", cells.name)) : cells.name}${t.fg("muted", cells.rest)}${tags ? `  ${tags}` : ""}`;
-      if (visibleWidth(row) > width) row = truncateToWidth(row, width, "…");
-      lines.push(row);
+      const name = active ? t.bold(t.fg("accent", cells.name)) : t.fg("text", cells.name);
+      const rest = t.fg(active ? "text" : "muted", cells.rest);
+      const raw = `${pointer(active, this.host)}${name}${rest}${tags ? `  ${tags}` : ""}`;
+      lines.push(active ? highlightRow(raw, width, t) : visibleWidth(raw) > width ? truncateToWidth(raw, width, "…") : raw);
     }
-    const below = list.length - (this.scroll + rows);
-    lines.push(below > 0 ? t.fg("dim", `  ${m("model.more", { count: below })}`) : "");
-    if (this.busy) lines.push("", t.fg("accent", `${spinner(this.host)} ${m("model.switching", { name: list[this.cursor]?.name ?? "" })}`));
+    const above = this.scroll;
+    const below = Math.max(0, list.length - (this.scroll + rows));
+    const styleMore = (text: string): string => t.fg("accent", text.slice(0, 1)) + t.fg("dim", text.slice(1));
+    const scrollParts = [
+      ...(above > 0 ? [styleMore(m("model.above", { count: above }))] : []),
+      ...(below > 0 ? [styleMore(m("model.more", { count: below }))] : []),
+    ];
+    lines.push(scrollParts.length > 0 ? `  ${scrollParts.join(t.fg("border", " · "))}` : "");
+    if (this.busy) lines.push("", `${spinner(this.host)} ${t.fg("accent", m("model.switching", { name: list[this.cursor]?.name ?? "" }))}`);
     else if (this.error) lines.push("", t.fg("error", `✗ ${this.error}`));
     return lines;
   }
@@ -925,7 +958,10 @@ class ImportStep implements SetupStep {
       const active = i === this.cursor && !this.result;
       const box = this.picked[i] ? t.fg("success", "[x]") : t.fg("dim", "[ ]");
       const label = source.label.padEnd(labelWidth);
-      return `${pointer(active, this.host)}${box} ${active ? t.bold(label) : label}   ${t.fg("muted", describe(source))}`;
+      const styledLabel = active ? t.bold(t.fg("accent", label)) : t.fg("text", label);
+      const row = `${pointer(active, this.host)}${box} ${styledLabel}   ${t.fg(active ? "muted" : "dim", describe(source))}`;
+      if (active) return highlightRow(row, width, t);
+      return visibleWidth(row) > width ? truncateToWidth(row, width, "…") : row;
     });
     lines.push("");
     if (this.result) {
@@ -933,13 +969,20 @@ class ImportStep implements SetupStep {
       return lines;
     }
     const focus = this.options.sources[this.cursor];
+    const bar = t.fg("border", "│ ");
+    const detailWidth = Math.max(10, width - 4);
+    const pushDetail = (text: string): void => {
+      for (const wrapped of wrapTextWithAnsi(t.fg("dim", text), detailWidth)) {
+        lines.push(`  ${bar}${wrapped}`);
+      }
+    };
     if (focus && focus.skills.length > 0) {
       const names = focus.skills.slice(0, NAMES_SHOWN).join(", ");
       const more = focus.skills.length - NAMES_SHOWN;
       const text = `${m("import.names", { names })}${more > 0 ? m("import.more", { count: more }) : ""}`;
-      lines.push(...wrapTextWithAnsi(t.fg("dim", text), width));
+      pushDetail(text);
     }
-    if (focus?.instructions) lines.push(...wrapTextWithAnsi(t.fg("dim", m("import.becomes", { file: focus.instructions })), width));
+    if (focus?.instructions) pushDetail(m("import.becomes", { file: focus.instructions }));
     lines.push("");
     lines.push(...wrapTextWithAnsi(t.fg("muted", m("import.safe")), width));
     return lines;
@@ -996,6 +1039,25 @@ export function readyTips(): string[] {
   return [m("ready.tip1"), m("ready.tip2"), m("ready.tip3"), m("ready.tip4")];
 }
 
+const SLASH_CMD = /(^|\s)(\/[a-z][a-z0-9-]*)\b/gi;
+
+/** Highlights slash commands (`/usage`, `/undo`, `/setup`) inside a tip without changing visible text. */
+function styleTip(tip: string, t: StepHost["theme"]): string {
+  let out = "";
+  let last = 0;
+  for (const match of tip.matchAll(SLASH_CMD)) {
+    const index = match.index ?? 0;
+    const lead = match[1]!;
+    const cmd = match[2]!;
+    const cmdStart = index + lead.length;
+    if (cmdStart > last) out += t.fg("text", tip.slice(last, cmdStart));
+    out += t.fg("accent", cmd);
+    last = cmdStart + cmd.length;
+  }
+  if (last < tip.length) out += t.fg("text", tip.slice(last));
+  return out;
+}
+
 class ReadyStep implements SetupStep {
   private readonly host: StepHost;
   private readonly summary: () => SetupSummary;
@@ -1015,14 +1077,14 @@ class ReadyStep implements SetupStep {
     return m("ready.subtitle");
   }
 
-  private lines(): string[] {
+  private lines(width: number): string[] {
     const t = this.host.theme;
     const summary = summaryLines(this.summary());
     return [
       ...summary.map((line) => t.fg(line.tone, `${line.tone === "success" ? "✓" : "!"} ${line.text}`)),
-      ...(summary.length > 0 ? [""] : []),
-      t.bold(m("ready.goodToKnow")),
-      ...readyTips().map((tip) => `${t.fg("accent", "  › ")}${tip}`),
+      ...(summary.length > 0 ? [t.fg("borderMuted", "─".repeat(Math.max(1, width)))] : []),
+      t.bold(t.fg("accent", m("ready.goodToKnow"))),
+      ...readyTips().map((tip) => `${t.fg("accent", "  › ")}${styleTip(tip, t)}`),
     ];
   }
 
@@ -1035,7 +1097,7 @@ class ReadyStep implements SetupStep {
   }
 
   animating(): boolean {
-    return this.shown() <= this.lines().length;
+    return this.shown() <= this.lines(40).length;
   }
 
   handleInput(data: string): void {
@@ -1043,7 +1105,7 @@ class ReadyStep implements SetupStep {
   }
 
   render(width: number): string[] {
-    return this.lines()
+    return this.lines(width)
       .slice(0, this.shown())
       .flatMap((line) => (visibleWidth(line) > width ? wrapTextWithAnsi(line, width) : [line]));
   }

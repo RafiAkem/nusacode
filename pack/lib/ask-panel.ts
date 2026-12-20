@@ -10,6 +10,7 @@ import type { Component, Focusable } from "@earendil-works/pi-tui";
 import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { messages } from "./i18n.ts";
+import { highlightRow, styleHints } from "./palette.ts";
 
 // Only what the person sees in the panel. What the model reads (normalizeQuestions, answersText) stays English.
 const say = messages(
@@ -42,7 +43,18 @@ export type Question = { question: string; header?: string; options: Option[]; m
 export type Answer = { question: string; header?: string; picked: string[] };
 export type AskResult = { answers: Answer[] } | undefined;
 
-type Colors = Pick<Theme, "fg" | "bold">;
+type Colors = Pick<Theme, "fg" | "bold"> & Partial<Pick<Theme, "bg" | "getBgAnsi">>;
+
+const RECOMMENDED_SUFFIX = /^(.*?)(\s*)(\(Recommended\))$/i;
+
+function formatOptionLabel(label: string, active: boolean, picked: boolean, t: Colors): string {
+  const styleMain = (text: string) =>
+    active ? t.fg("accent", t.bold(text)) : picked ? t.fg("success", text) : t.fg("text", text);
+  const match = RECOMMENDED_SUFFIX.exec(label);
+  if (!match) return styleMain(label);
+  const [, main, gap, badge] = match;
+  return `${main ? styleMain(main) : ""}${gap}${t.fg("success", badge)}`;
+}
 
 export const MAX_QUESTIONS = 4;
 export const MIN_OPTIONS = 2;
@@ -200,37 +212,75 @@ export class AskPanel implements Component, Focusable {
   render(width: number): string[] {
     const t = this.theme;
     const inner = Math.max(10, width - 4);
+    const divider = t.fg("borderMuted", "─".repeat(inner));
     const body: string[] = [];
     if (this.questions.length > 1) {
       const chips = this.questions.map((q, i) => {
-        const label = `${this.answered[i] ? "✓" : "·"} ${q.header ?? say("questionTab", { number: i + 1 })}`;
-        return i === this.tab ? t.fg("accent", t.bold(`[${label}]`)) : t.fg(this.answered[i] ? "success" : "dim", ` ${label} `);
+        const header = q.header ?? say("questionTab", { number: i + 1 });
+        if (i === this.tab) {
+          const pill = t.fg("accent", t.bold(`[${this.answered[i] ? "✓" : "●"} ${header}]`));
+          return typeof t.bg === "function" ? t.bg("selectedBg", pill) : pill;
+        }
+        return this.answered[i] ? t.fg("success", ` ✓ ${header} `) : t.fg("dim", ` ○ ${header} `);
       });
-      body.push(chips.join(" "), "");
+      body.push(chips.join(" "), divider);
     }
-    for (const line of wrapTextWithAnsi(t.bold(this.q.question), inner)) body.push(line);
+    for (const line of wrapTextWithAnsi(t.fg("text", t.bold(this.q.question)), inner)) body.push(line);
     body.push("");
     const q = this.q;
     const at = this.cursor[this.tab];
+    const descIndent = q.multiSelect ? 6 : 5;
+    const descPad = " ".repeat(descIndent);
     q.options.forEach((option, i) => {
       const here = at === i && !this.typing;
-      const mark = q.multiSelect ? (this.picked[this.tab].has(i) ? "[x]" : "[ ]") : `${i + 1}.`;
-      const head = `${here ? "›" : " "} ${mark} ${option.label}`;
-      body.push(here ? t.fg("accent", t.bold(head)) : this.picked[this.tab].has(i) ? t.fg("success", head) : head);
-      if (option.description) for (const line of wrapTextWithAnsi(option.description, inner - 6)) body.push(`      ${t.fg("dim", line)}`);
+      const isPicked = this.picked[this.tab].has(i);
+      const pointer = here ? t.fg("accent", t.bold("❯")) : " ";
+      const mark = q.multiSelect
+        ? isPicked
+          ? t.fg("success", "[x]")
+          : t.fg("dim", "[ ]")
+        : here
+          ? t.fg("accent", t.bold(`${i + 1}.`))
+          : isPicked
+            ? t.fg("success", `${i + 1}.`)
+            : t.fg("dim", `${i + 1}.`);
+      const content = `${pointer} ${mark} ${formatOptionLabel(option.label, here, isPicked, t)}`;
+      body.push(here ? highlightRow(content, inner, t) : content);
+      if (option.description) {
+        const descColor = here ? "muted" : "dim";
+        for (const line of wrapTextWithAnsi(option.description, Math.max(4, inner - descIndent))) {
+          body.push(`${descPad}${t.fg(descColor, line)}`);
+        }
+      }
     });
     const otherHere = at === q.options.length;
-    const otherNumber = q.multiSelect ? "[ ]" : `${q.options.length + 1}.`;
+    const saved = this.other[this.tab];
+    const otherMark = q.multiSelect
+      ? saved
+        ? t.fg("success", "[x]")
+        : t.fg("dim", "[ ]")
+      : otherHere
+        ? t.fg("accent", t.bold(`${q.options.length + 1}.`))
+        : saved
+          ? t.fg("success", `${q.options.length + 1}.`)
+          : t.fg("dim", `${q.options.length + 1}.`);
     if (this.typing) {
-      // The input gets what the label leaves: 14 columns with the English "Other: ".
       const label = say("otherTyping");
-      body.push(t.fg("accent", `› ${otherNumber} ${label}`) + (this.input.render(Math.max(5, inner - 7 - visibleWidth(label)))[0] ?? ""));
+      const prefix = `${t.fg("accent", t.bold("❯"))} ${otherMark} ${t.fg("accent", t.bold(label))}`;
+      const renderedInput = this.input.render(Math.max(5, inner - visibleWidth(prefix)))[0] ?? "";
+      body.push(highlightRow(prefix + renderedInput, inner, t));
     } else {
-      const saved = this.other[this.tab];
-      const head = `${otherHere ? "›" : " "} ${otherNumber} ${say("other")}${saved ? ` ${saved}` : ""}`;
-      body.push(otherHere ? t.fg("accent", t.bold(head)) : saved ? t.fg("success", head) : t.fg("muted", head));
+      const pointer = otherHere ? t.fg("accent", t.bold("❯")) : " ";
+      const text = `${say("other")}${saved ? ` ${saved}` : ""}`;
+      const styledText = otherHere
+        ? t.fg("accent", t.bold(text))
+        : saved
+          ? t.fg("success", text)
+          : t.fg("muted", text);
+      const content = `${pointer} ${otherMark} ${styledText}`;
+      body.push(otherHere ? highlightRow(content, inner, t) : content);
     }
-    body.push("");
+    body.push(divider);
     const hint = this.typing
       ? say("typingHint")
       : [
@@ -239,10 +289,13 @@ export class AskPanel implements Component, Focusable {
           ...(this.questions.length > 1 ? [say("switchHint")] : []),
           say("dismissHint"),
         ].join(" · ");
-    for (const line of wrapTextWithAnsi(hint, inner)) body.push(t.fg("dim", line));
+    for (const line of wrapTextWithAnsi(styleHints(hint, t), inner)) body.push(line);
 
     const edge = (text: string) => t.fg("accent", text);
-    const row = (content: string) => `${edge("│")} ${truncateToWidth(content, inner, "…")}${" ".repeat(Math.max(0, inner - visibleWidth(truncateToWidth(content, inner, "…"))))} ${edge("│")}`;
+    const row = (content: string) => {
+      const fit = truncateToWidth(content, inner, "…");
+      return `${edge("│")} ${fit}${" ".repeat(Math.max(0, inner - visibleWidth(fit)))} ${edge("│")}`;
+    };
     return [edge(`╭${"─".repeat(inner + 2)}╮`), ...body.map(row), edge(`╰${"─".repeat(inner + 2)}╯`)];
   }
 }

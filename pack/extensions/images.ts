@@ -13,6 +13,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { findImagePaths, formatBytes, isImageFile, mimeFor, openExternally, Picture, readForModel } from "../lib/image-preview.ts";
 import { messages } from "../lib/i18n.ts";
+import { styleHints } from "../lib/palette.ts";
 
 const t = messages(
   {
@@ -67,7 +68,7 @@ export function stripLines(view: StripView, width: number, theme: Pick<Theme, "f
   if (view.items.length === 0) return [];
   if (view.enlarged) {
     return [
-      truncateToWidth(`${theme.fg("accent", theme.bold(view.enlarged.title))}  ${theme.fg("dim", t("enlargedHint", { key, open: OPEN_KEY }))}`, width, "…"),
+      truncateToWidth(`${theme.fg("accent", theme.bold(view.enlarged.title))}  ${styleHints(t("enlargedHint", { key, open: OPEN_KEY }), theme)}`, width, "…"),
       ...view.enlarged.rows.map((row) => truncateToWidth(row, width, "")),
     ];
   }
@@ -80,7 +81,7 @@ export function stripLines(view: StripView, width: number, theme: Pick<Theme, "f
   }
   lines.push(shown.map((item) => theme.fg("dim", pad(truncateToWidth(item.label, THUMB_COLS, "…"), THUMB_COLS))).join(" ".repeat(GAP)));
   const more = view.items.length - shown.length;
-  lines.push(theme.fg("dim", more > 0 ? t("stripHintMore", { more, key, open: OPEN_KEY }) : t("stripHint", { key, open: OPEN_KEY })));
+  lines.push(styleHints(more > 0 ? t("stripHintMore", { more, key, open: OPEN_KEY }) : t("stripHint", { key, open: OPEN_KEY }), theme));
   return lines.map((line) => truncateToWidth(line, width, ""));
 }
 

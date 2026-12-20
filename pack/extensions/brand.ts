@@ -14,13 +14,29 @@ import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Color, Component, TUI } from "@earendil-works/pi-tui";
-import { foregroundAnsi, mixColors, parseColor, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { foregroundAnsi, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ContextUsage, ExtensionAPI, ExtensionContext, SessionInfo, Theme } from "@earendil-works/pi-coding-agent";
 import { keyText, SessionManager } from "@earendil-works/pi-coding-agent";
 import { SUMMARY_CHANNEL, type SummaryRow } from "./meter.ts";
 import { messages } from "../lib/i18n.ts";
 import { agentDir } from "../lib/home.ts";
+import {
+  LOGO,
+  LOGO_GLYPHS,
+  brandPalette,
+  clamp01,
+  contextGauge,
+  haloRampColor,
+  logoCellColor,
+  mixOklch,
+  themeAppearance,
+  workingIndicatorFrames,
+  type BrandAppearance,
+  type BrandPalette,
+} from "../lib/palette.ts";
 import { availableUpdate, UPDATE_COMMAND } from "../lib/update-check.ts";
+
+export { LOGO } from "../lib/palette.ts";
 
 const t = messages(
   {
@@ -99,59 +115,53 @@ const t = messages(
 
 type ColorMode = ReturnType<Theme["getColorMode"]>;
 
+const TAU = 2 * Math.PI;
 const RESET = "\x1b[0m";
+const RESET_FG = "\x1b[39m";
+const BOLD = "\x1b[1m";
+const BOLD_OFF = "\x1b[22m";
 
-/** The N, by material: S silver face, G green face, g the lit inner edge. */
-export const LOGO = [
-  "              GGGGG     ",
-  "    SSSSS     GGGGGG    ",
-  "   SSSSSSSS   GGGGGG    ",
-  "   SSSSSSSSS  GGGGGG    ",
-  "   SSSS SSSSS GGGGGG    ",
-  "   SSgG  SSSSSSGGGGG    ",
-  "   SSgG   SSSSSSGGGG    ",
-  "   SSgG    SSSSSSSGG    ",
-  "   SSgG     SSSSSSSS    ",
-  "   SSgG      SSSSSSS    ",
-  "   SSgG       SSSSSS    ",
-];
-const LOGO_WIDTH = LOGO[0].length;
+const LOGO_WIDTH = LOGO[0]!.length;
 const LOGO_HEIGHT = LOGO.length;
-export const GLYPHS: Record<string, string> = { S: "#", G: "%", g: "|" };
-
-/** Each material's color at the top and bottom of the logo; the green is nusagate.com's accent. */
-export const SHADES: Record<string, [Color, Color]> = {
-  S: [parseColor("#dfe8e3"), parseColor("#8fa39a")],
-  G: [parseColor("#4ed899"), parseColor("#0c6e4a")],
-  g: [parseColor("#5cdea2"), parseColor("#5cdea2")],
-};
-/** Halo brightness from faint to the comet's head; nusagate.com's accent and glow core. */
-const HALO_DIM = parseColor("#1a7a55");
-const HALO_MID = parseColor("#4ed899");
-const HALO_CORE = parseColor("#ecfff6");
 
 /** Halo ellipse, in cells. It rises to the right like the ring in the logo. */
-const HALO = { centerX: 11.5, centerY: 5.5, radiusX: 11.5, radiusY: 1.4, tilt: 1.4 };
-const HALO_SAMPLES = 360;
+const HALO = { centerX: 11.5, centerY: 5.75, radiusX: 11.5, radiusY: 1.25, tilt: 1.5 };
+const HALO_SAMPLES = 720;
 /** Fraction of the ring the comet's tail covers. */
 const COMET_TAIL = 0.35;
-const HALO_REST_INTENSITY = 0.5;
-const HALO_PERIOD_MS = 2_400;
-const HALO_TICK_MS = 66;
-const HALO_RAMP = ".-~=*";
+const HALO_PERIOD_MS = 2_800;
+const HALO_TICK_MS = 60;
+/** Radial reach of the comet's emerald-white light spill onto nearby N cells, in columns. */
+const SPILL_RADIUS = 5.5;
+const CONTEXT_GAUGE_WIDTH = 6;
 
-type HaloCell = { x: number; y: number; angle: number; front: boolean };
+type HaloCell = { x: number; y: number; angle: number; glyph: string; front: boolean; turn: boolean };
 
-/** Cells on the ring. The near half passes in front of the N, the far half behind it. */
+/**
+ * Cells on the tilted orbital halo, traced at half-row resolution (`─` upper half,
+ * `_` lower half, `(` / `)` at the turns). Where both arcs share a cell, turns and
+ * the near arc win so the front sweep passes cleanly in front of the N.
+ */
 const HALO_CELLS: HaloCell[] = (() => {
   const cells = new Map<string, HaloCell>();
   for (let i = 0; i < HALO_SAMPLES; i++) {
-    const angle = (i / HALO_SAMPLES) * 2 * Math.PI;
+    const angle = (i / HALO_SAMPLES) * TAU;
     const x = Math.round(HALO.centerX + HALO.radiusX * Math.cos(angle));
-    const y = Math.round(HALO.centerY + HALO.radiusY * Math.sin(angle) - HALO.tilt * Math.cos(angle));
-    const key = `${x},${y}`;
-    if (x < 0 || x >= LOGO_WIDTH || y < 0 || y >= LOGO_HEIGHT || cells.has(key)) continue;
-    cells.set(key, { x, y, angle, front: Math.sin(angle) > 0 });
+    const y = HALO.centerY + HALO.radiusY * Math.sin(angle) - HALO.tilt * Math.cos(angle);
+    const half = Math.round(y * 2);
+    const row = Math.floor(half / 2);
+    if (x < 0 || x >= LOGO_WIDTH || row < 0 || row >= LOGO_HEIGHT) continue;
+    const cos = Math.cos(angle);
+    const turn = Math.abs(cos) > 0.985;
+    const glyph = turn ? (cos > 0 ? ")" : "(") : half % 2 === 0 ? "─" : "_";
+    const front = Math.sin(angle) > 0 || turn;
+    const key = `${x},${row}`;
+    const seen = cells.get(key);
+    if (seen) {
+      if (seen.turn && (!turn || Math.abs(cos) <= Math.abs(Math.cos(seen.angle)))) continue;
+      if (!turn && (seen.front || !front)) continue;
+    }
+    cells.set(key, { x, y: row, angle, glyph, front, turn });
   }
   return [...cells.values()];
 })();
@@ -191,42 +201,86 @@ function readVersion(): string {
   return "0.0.0";
 }
 
-function haloCell(cell: HaloCell, phase: number | null): { glyph: string; color: Color } {
-  let intensity = HALO_REST_INTENSITY;
-  if (phase !== null) {
-    const behindHead = (((phase - cell.angle / (2 * Math.PI)) % 1) + 1) % 1;
-    intensity = 0.2 + 0.8 * Math.max(0, 1 - behindHead / COMET_TAIL) ** 2;
+function haloCell(
+  cell: HaloCell,
+  headAngle: number | null,
+  isHead: boolean,
+  palette: BrandPalette,
+): { glyph: string; color: Color; bold: boolean } {
+  if (isHead) return { glyph: "●", color: palette.haloCore, bold: true };
+  const side = (Math.cos(cell.angle) + 1) / 2;
+  if (headAngle === null) {
+    const rest = 0.24 + 0.36 * side + (cell.front ? 0.14 : 0);
+    return { glyph: cell.glyph, color: haloRampColor(rest, palette), bold: false };
   }
-  const color =
-    intensity < 0.5
-      ? mixColors(HALO_DIM, HALO_MID, intensity * 2, "srgb")
-      : mixColors(HALO_MID, HALO_CORE, (intensity - 0.5) * 2, "srgb");
-  const cos = Math.cos(cell.angle);
-  const glyph =
-    Math.abs(cos) > 0.985 ? (cos > 0 ? ")" : "(") : HALO_RAMP[Math.min(HALO_RAMP.length - 1, Math.floor(intensity * HALO_RAMP.length))];
-  return { glyph, color };
+  const behindHead = ((((cell.angle - headAngle) / TAU) % 1) + 1) % 1;
+  const tail = Math.max(0, 1 - behindHead / COMET_TAIL) ** 2;
+  const baseRest = 0.16 + 0.24 * side + (cell.front ? 0.1 : 0);
+  const intensity = clamp01(Math.max(baseRest, 0.2 + 0.8 * tail));
+  const hotStroke = cell.glyph === "─" && intensity > 0.68;
+  return {
+    glyph: hotStroke ? "━" : cell.glyph,
+    color: haloRampColor(intensity, palette),
+    bold: hotStroke,
+  };
 }
 
-/** The logo with the comet at `phase` in [0, 1), or the evenly lit ring when null. */
-export function logoFrame(mode: ColorMode, phase: number | null = null): string[] {
+/** The sculptural N and orbital halo with the comet at `phase` in [0, 1), or the resting ring when null. */
+export function logoFrame(
+  mode: ColorMode,
+  phase: number | null = null,
+  appearance: BrandAppearance = "dark",
+): string[] {
+  const palette = brandPalette(appearance);
+  const spillTint = mixOklch(palette.haloMid, palette.sheen, 0.52);
+  const headAngle = phase === null ? null : Math.PI - (((phase % 1) + 1) % 1) * TAU;
+  const headX = headAngle === null ? 0 : HALO.centerX + HALO.radiusX * Math.cos(headAngle);
+  const headY =
+    headAngle === null ? 0 : HALO.centerY + HALO.radiusY * Math.sin(headAngle) - HALO.tilt * Math.cos(headAngle);
+  const frontFactor = headAngle === null ? 0 : 0.16 + 0.28 * clamp01((Math.sin(headAngle) + 0.25) / 0.5);
+
   const grid = LOGO.map((line, y) =>
-    [...line].map((material) => {
-      if (material === " ") return { glyph: " ", color: null as Color | null };
-      const [top, bottom] = SHADES[material];
-      return { glyph: GLYPHS[material], color: mixColors(top, bottom, y / (LOGO_HEIGHT - 1), "srgb") as Color | null };
+    [...line].map((material, x) => {
+      const glyph = LOGO_GLYPHS[material];
+      const base = glyph ? logoCellColor(material, x, y, LOGO_WIDTH, LOGO_HEIGHT, palette) : null;
+      if (!glyph || !base) return { glyph: " ", color: null as Color | null, bold: false };
+      let color = base;
+      if (headAngle !== null) {
+        const dist = Math.hypot(x - headX, (y - headY) * 2);
+        const radial = clamp01(1 - dist / SPILL_RADIUS);
+        const spill = frontFactor * radial * radial;
+        if (spill > 0.005) color = mixOklch(color, spillTint, spill);
+      }
+      return { glyph, color: color as Color | null, bold: false };
     }),
   );
-  for (const cell of HALO_CELLS) {
-    if (cell.front || grid[cell.y][cell.x].glyph === " ") grid[cell.y][cell.x] = haloCell(cell, phase);
+
+  let headCell: HaloCell | null = null;
+  if (headAngle !== null) {
+    let nearest = 0.08;
+    for (const cell of HALO_CELLS) {
+      const behind = ((((cell.angle - headAngle) / TAU) % 1) + 1) % 1;
+      if (behind < nearest) {
+        nearest = behind;
+        headCell = cell;
+      }
+    }
   }
+
+  for (const cell of HALO_CELLS) {
+    if (cell.front || grid[cell.y]![cell.x]!.glyph === " ") {
+      grid[cell.y]![cell.x] = haloCell(cell, headAngle, cell === headCell, palette);
+    }
+  }
+
   return grid.map((row) => {
     let previous = "";
-    const cells = row.map(({ glyph, color }) => {
+    const cells = row.map(({ glyph, color, bold }) => {
       if (!color) return glyph;
       const ansi = foregroundAnsi(color, mode);
       const prefix = ansi === previous ? "" : ansi;
       previous = ansi;
-      return prefix + glyph;
+      return prefix + (bold ? `${BOLD}${glyph}${BOLD_OFF}` : glyph);
     });
     return cells.join("") + RESET;
   });
@@ -267,24 +321,24 @@ function center(text: string, width: number): string {
 
 function rightColumn(view: WelcomeView, width: number, theme: Theme): string[] {
   const heading = (text: string) => ` ${theme.bold(theme.fg("accent", text))}`;
-  const separator = ` ${theme.fg("dim", "─".repeat(Math.max(0, width - 2)))}`;
+  const separator = ` ${theme.fg("borderMuted", "─".repeat(Math.max(0, width - 2)))}`;
   const slots = (lines: string[], count: number) => [...lines, ...Array<string>(count).fill("")].slice(0, count);
 
   const labelWidth = Math.max(0, ...view.usage.map((row) => visibleWidth(row.label))) + 2;
   const padLabel = (label: string) => label + " ".repeat(Math.max(0, labelWidth - visibleWidth(label)));
   const usage = view.usage.map(
-    (row) => ` ${theme.fg("dim", padLabel(row.label))}${theme.fg(row.warn ? "warning" : "muted", row.value)}`,
+    (row) => ` ${theme.fg("dim", padLabel(row.label))}${theme.fg(row.warn ? "warning" : "text", row.value)}`,
   );
 
   const sessions = view.sessions.map((session) => {
     const suffix = ` (${session.ago})`;
     const budget = Math.max(1, width - 4 - visibleWidth(suffix));
-    return `${theme.fg("dim", " • ")}${theme.fg("muted", truncateToWidth(session.label, budget, "…"))}${theme.fg("dim", suffix)}`;
+    return `${theme.fg("accent", " • ")}${theme.fg("text", truncateToWidth(session.label, budget, "…"))}${theme.fg("dim", suffix)}`;
   });
 
   return [
     heading(t("tips")),
-    ...view.tips.map(([key, text]) => ` ${theme.fg("dim", key)}${theme.fg("muted", ` ${text}`)}`),
+    ...view.tips.map(([key, text]) => ` ${theme.fg("text", key)}${theme.fg("muted", ` ${text}`)}`),
     separator,
     heading(t("usage")),
     ...slots(usage.length > 0 ? usage : [` ${theme.fg("dim", t("loading"))}`], USAGE_SLOTS),
@@ -301,45 +355,54 @@ export function welcomeLines(view: WelcomeView, termWidth: number, theme: Theme,
   const twoColumns = boxWidth - 3 - LEFT_COLUMN >= MIN_RIGHT_COLUMN;
   const leftWidth = twoColumns ? LEFT_COLUMN : boxWidth - 2;
   const rightWidth = twoColumns ? boxWidth - 3 - LEFT_COLUMN : 0;
-  const border = (text: string) => theme.fg("dim", text);
+  const border = (text: string) => theme.fg("border", text);
+  const divider = (text: string) => theme.fg("borderMuted", text);
   const fit = (text: string, width: number) => truncateToWidth(text, width, "…", true);
+  const mode = theme.getColorMode();
+  const palette = brandPalette(themeAppearance(theme));
 
   const left = [
     "",
-    center(theme.bold(fit(t("greeting"), leftWidth).trimEnd()), leftWidth),
+    center(theme.bold(theme.fg("text", fit(t("greeting"), leftWidth).trimEnd())), leftWidth),
     "",
     ...logo.map((line) => center(line, leftWidth)),
     "",
-    center(theme.fg("muted", fit(view.model, leftWidth - 2).trimEnd()), leftWidth),
-    center(theme.fg("dim", view.provider), leftWidth),
+    center(theme.fg("text", fit(view.model, leftWidth - 2).trimEnd()), leftWidth),
+    center(theme.fg("dim", fit(view.provider, leftWidth - 2).trimEnd()), leftWidth),
   ];
   const right = twoColumns ? rightColumn(view, rightWidth, theme) : [];
 
+  const wordmark = theme.bold(
+    `${foregroundAnsi(palette.wordSilver, mode)}Nusa${foregroundAnsi(palette.wordEmerald, mode)}Code${RESET_FG}`,
+  );
   const version = view.update
     ? `${theme.fg("muted", ` v${view.version} → `)}${theme.bold(theme.fg("warning", `v${view.update}`))} `
     : theme.fg("muted", ` v${view.version} `);
-  const title = `${border("───")} ${theme.bold(theme.fg("accent", "NusaCode"))}${version}`;
-  const titleFill = Math.max(0, boxWidth - 2 - visibleWidth(title));
-  const lines = [`${border("╭")}${truncateToWidth(title, boxWidth - 2, "…")}${border(`${"─".repeat(titleFill)}╮`)}`];
+  const title = `${border("───")} ${theme.fg("accent", "◆ ")}${wordmark}${version}`;
+  const fittedTitle = truncateToWidth(title, boxWidth - 2, "…");
+  const titleFill = Math.max(0, boxWidth - 2 - visibleWidth(fittedTitle));
+  const lines = [`${border("╭")}${fittedTitle}${border(`${"─".repeat(titleFill)}╮`)}`];
 
   for (let i = 0; i < Math.max(left.length, right.length); i++) {
-    const cells = [fit(left[i] ?? "", leftWidth)];
-    if (twoColumns) cells.push(fit(right[i] ?? "", rightWidth));
-    lines.push(border("│") + cells.join(border("│")) + border("│"));
+    const leftCell = fit(left[i] ?? "", leftWidth);
+    const body = twoColumns ? leftCell + divider("│") + fit(right[i] ?? "", rightWidth) : leftCell;
+    lines.push(border("│") + body + border("│"));
   }
   lines.push(
-    border(twoColumns ? `╰${"─".repeat(leftWidth)}┴${"─".repeat(rightWidth)}╯` : `╰${"─".repeat(leftWidth)}╯`),
+    twoColumns
+      ? border(`╰${"─".repeat(leftWidth)}`) + divider("┴") + border(`${"─".repeat(rightWidth)}╯`)
+      : border(`╰${"─".repeat(leftWidth)}╯`),
   );
 
   // The update notice takes the tip's line, so the header never changes height
   // when the check answers after the screen is drawn.
   if (view.update) {
-    const label = theme.fg("warning", t("updateLabel"));
+    const label = theme.bold(theme.fg("warning", t("updateLabel")));
     const text = theme.fg("muted", t("updateText", { version: view.update, command: UPDATE_COMMAND }));
     lines.push(truncateToWidth(` ${label}${text}`, boxWidth, "…"));
   } else if (view.tip) {
     const label = theme.fg("customMessageLabel", t("tipLabel"));
-    lines.push(truncateToWidth(` ${theme.italic(label + theme.fg("muted", view.tip))}`, boxWidth, "…"));
+    lines.push(truncateToWidth(` ${label}${theme.italic(theme.fg("muted", view.tip))}`, boxWidth, "…"));
   }
   return lines;
 }
@@ -408,7 +471,12 @@ class WelcomeHeader implements Component {
   private lines(width: number): string[] {
     const phase =
       this.animationStart === null ? null : ((performance.now() - this.animationStart) / HALO_PERIOD_MS) % 1;
-    return welcomeLines(this.view, width, this.theme, logoFrame(this.theme.getColorMode(), phase));
+    return welcomeLines(
+      this.view,
+      width,
+      this.theme,
+      logoFrame(this.theme.getColorMode(), phase, themeAppearance(this.theme)),
+    );
   }
 
   render(width: number): string[] {
@@ -449,22 +517,50 @@ function contextText(context: ContextUsage, theme: Theme): string {
   return percent > 70 ? theme.fg("warning", text) : theme.fg("muted", text);
 }
 
-/** One line: session on the left, statuses on the right. Statuses wrap below when both don't fit. */
+function styleStatus(text: string, theme: Theme): string {
+  return text
+    .split(" · ")
+    .map((segment) => theme.fg("muted", segment))
+    .join(theme.fg("dim", " · "));
+}
+
+/** One line: session on the left, statuses on the right. Drops the gauge before wrapping to two lines. */
 export function statusBarLines(view: StatusBarView, width: number, theme: Theme): string[] {
-  const model = view.thinking ? `${view.model} • ${view.thinking}` : view.model;
-  const parts = [theme.fg("accent", `◆ ${model}`), theme.fg("text", view.folder)];
-  if (view.sessionName) parts.push(theme.fg("muted", view.sessionName));
-  if (view.branch) parts.push(theme.fg("success", view.branch));
-  if (view.context) {
-    const auto = view.autoCompact ? theme.fg("dim", " ⟲") : "";
-    parts.push(contextText(view.context, theme) + auto);
+  const sep = theme.fg("border", " · ");
+  const buildLeft = (withGauge: boolean): string => {
+    const model = view.thinking
+      ? `${theme.bold(theme.fg("text", view.model))}${theme.fg("dim", " • ")}${theme.fg("accent", view.thinking)}`
+      : theme.bold(theme.fg("text", view.model));
+    const parts = [theme.fg("accent", "◆ ") + model, theme.fg("muted", view.folder)];
+    if (view.sessionName) parts.push(theme.fg("muted", view.sessionName));
+    if (view.branch) parts.push(theme.fg("success", view.branch));
+    if (view.context) {
+      const auto = view.autoCompact ? theme.fg("dim", " ⟲") : "";
+      const usage = withGauge
+        ? `${contextGauge(view.context.percent, CONTEXT_GAUGE_WIDTH, theme)} ${contextText(view.context, theme)}${auto}`
+        : `${contextText(view.context, theme)}${auto}`;
+      parts.push(usage);
+    }
+    return parts.join(sep);
+  };
+
+  const compactLeft = buildLeft(false);
+  const fullLeft = view.context ? buildLeft(true) : compactLeft;
+  const statuses = view.statuses.filter((text) => text.length > 0);
+  const right = statuses.map((text) => styleStatus(text, theme)).join(" ");
+
+  if (!right) {
+    const chosen = view.context && visibleWidth(fullLeft) <= width ? fullLeft : compactLeft;
+    return [truncateToWidth(chosen, width, "…")];
   }
-  const left = parts.join(theme.fg("dim", " · "));
-  const right = theme.fg("dim", view.statuses.join(" "));
-  if (!right) return [truncateToWidth(left, width, "…")];
-  const gap = width - visibleWidth(left) - visibleWidth(right);
-  if (gap >= 2) return [left + " ".repeat(gap) + right];
-  return [truncateToWidth(left, width, "…"), truncateToWidth(right, width, "…")];
+  const fullGap = width - visibleWidth(fullLeft) - visibleWidth(right);
+  if (fullGap >= 2) return [fullLeft + " ".repeat(fullGap) + right];
+  if (view.context) {
+    const compactGap = width - visibleWidth(compactLeft) - visibleWidth(right);
+    if (compactGap >= 2) return [compactLeft + " ".repeat(compactGap) + right];
+  }
+  const wrappedLeft = view.context && visibleWidth(fullLeft) <= width ? fullLeft : compactLeft;
+  return [truncateToWidth(wrappedLeft, width, "…"), truncateToWidth(right, width, "…")];
 }
 
 /** pi uses a placeholder model named "unknown" when no provider has a key. */
@@ -557,6 +653,11 @@ export default function brand(pi: ExtensionAPI) {
   pi.on("session_start", (event, ctx) => {
     if (ctx.mode !== "tui") return;
     mountStatusBar(pi, ctx);
+    const uiTheme = ctx.ui.theme;
+    ctx.ui.setWorkingIndicator?.({
+      frames: workingIndicatorFrames(uiTheme?.getColorMode?.() ?? "truecolor", themeAppearance(uiTheme)),
+      intervalMs: 80,
+    });
     ctx.ui.setHiddenThinkingLabel(t("reasoningLabel", { key: keyText("app.thinking.toggle") }));
     const view: WelcomeView = {
       version: readVersion(),

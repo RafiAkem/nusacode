@@ -70,30 +70,61 @@ test("narrow terminals drop the right column and stay in bounds", () => {
 });
 
 test("every logo frame has the same size and fits the left column", () => {
-  for (const phase of [null, 0, 0.25, 0.5, 0.75]) {
-    const lines = logoFrame("truecolor", phase).map(plain);
-    assert.equal(lines.length, 11);
-    for (const line of lines) assert.equal([...line].length, 24);
+  for (const appearance of ["dark", "light"] as const) {
+    for (const phase of [null, 0, 0.25, 0.5, 0.75]) {
+      const lines = logoFrame("truecolor", phase, appearance).map(plain);
+      assert.equal(lines.length, 11);
+      for (const line of lines) assert.equal([...line].length, 24);
+    }
   }
 });
 
 test("the comet moves around the halo and the N's cells stay put", () => {
-  const nCells = (lines: string[]) => lines.map(plain).join("").replace(/[^#%|]/g, "").length;
+  const nCells = (lines: string[]) => lines.map(plain).join("").replace(/[^█]/g, "").length;
+  const rest = logoFrame("truecolor");
   const quarter = logoFrame("truecolor", 0.25);
   const threeQuarter = logoFrame("truecolor", 0.75);
   assert.notDeepEqual(quarter, threeQuarter);
   assert.equal(nCells(quarter), nCells(threeQuarter));
-  assert.equal(nCells(quarter), nCells(logoFrame("truecolor")));
+  assert.equal(nCells(quarter), nCells(rest));
+  assert.ok(quarter.map(plain).join("").includes("●"), "orbiting comet head renders as ● on the near arc");
+  assert.ok(!rest.map(plain).join("").includes("●"), "resting ring has no comet orb");
 });
 
 test("the halo's near side crosses the N and its far side goes behind it", () => {
-  const ring = /[.\-~=*()]/;
+  const ring = /[─━_()●·]/;
   const lines = logoFrame("truecolor").map(plain);
   // Row 7: the near arc runs over the left pillar, which is solid there without the ring.
-  assert.ok(ring.test(lines[7].slice(3, 7)), lines[7]);
+  assert.ok(ring.test(lines[7]!.slice(3, 7)), lines[7]);
   // Row 4: the far arc reaches the right pillar, whose cells stay solid.
-  assert.ok(!ring.test(lines[4].slice(14, 20)), lines[4]);
-  assert.ok(ring.test(lines[4].slice(20)), lines[4]);
+  assert.ok(!ring.test(lines[4]!.slice(14, 20)), lines[4]);
+  assert.ok(ring.test(lines[4]!.slice(20)), lines[4]);
+  const rowOf = (char: string) => lines.findIndex((line) => line.includes(char));
+  assert.ok(rowOf(")") < rowOf("("), "the right turn sits higher than the left turn");
+});
+
+test("logoFrame adapts its OKLCH palette between dark and light appearances", () => {
+  const dark = logoFrame("truecolor", null, "dark");
+  const light = logoFrame("truecolor", null, "light");
+  assert.deepEqual(dark.map(plain), light.map(plain), "silhouette is identical across appearances");
+  assert.notDeepEqual(dark, light, "ANSI colours shift for light vs dark backgrounds");
+
+  const lightTheme = { ...theme, appearance: "light" } as unknown as Theme;
+  const darkTop = welcomeLines(view, 120, theme, dark)[0]!;
+  const lightTop = welcomeLines(view, 120, lightTheme, light)[0]!;
+  assert.equal(plain(darkTop), plain(lightTop));
+  assert.notEqual(darkTop, lightTop, "wordmark colour adapts to light theme");
+});
+
+test("orbiting comet casts radial light spill onto nearby N cells", () => {
+  const rest = logoFrame("truecolor", null);
+  const front = logoFrame("truecolor", 0.25);
+  const back = logoFrame("truecolor", 0.75);
+  // Row 8 holds pure N blocks directly beneath the near arc (row 7), with no halo cells.
+  assert.equal(plain(front[8]!), plain(rest[8]!));
+  assert.equal(plain(back[8]!), plain(rest[8]!));
+  assert.notEqual(front[8], rest[8], "near comet spills emerald-white light onto row 8 N cells");
+  assert.notEqual(front[8], back[8], "spill follows the comet as it moves away to the far arc");
 });
 
 /** Mounts the extension's header on a fake TUI; `docRows` is the rendered document height. */
@@ -186,19 +217,92 @@ const bar: StatusBarView = {
   statuses: ["nusa · Rp 5 · 3.1k tok · 42 tok/s"],
 };
 
-test("status bar puts the session left and the meter right on one line", () => {
+test("status bar puts the session left with context gauge and the meter right on one line", () => {
   const lines = statusBarLines(bar, 100, theme).map(plain);
   assert.equal(lines.length, 1);
-  assert.equal([...lines[0]].length, 100);
-  assert.ok(lines[0].startsWith("◆ deepseek-v4.1-flash · nusacode · main · 0.3%/1M ⟲"), lines[0]);
-  assert.ok(lines[0].endsWith("nusa · Rp 5 · 3.1k tok · 42 tok/s"), lines[0]);
+  assert.equal([...lines[0]!].length, 100);
+  assert.ok(lines[0]!.startsWith("◆ deepseek-v4.1-flash · nusacode · main · ━───── 0.3%/1M ⟲"), lines[0]);
+  assert.ok(lines[0]!.endsWith("nusa · Rp 5 · 3.1k tok · 42 tok/s"), lines[0]);
+});
+
+test("status bar drops the context gauge on medium widths before wrapping to two lines", () => {
+  const medium = statusBarLines(bar, 88, theme).map(plain);
+  assert.equal(medium.length, 1, "falls back to compact text to stay on one line");
+  assert.equal([...medium[0]!].length, 88);
+  assert.ok(medium[0]!.startsWith("◆ deepseek-v4.1-flash · nusacode · main · 0.3%/1M ⟲"), medium[0]);
+  assert.ok(!medium[0]!.includes("━"), "compact fallback omits the gauge bar");
+  assert.ok(medium[0]!.endsWith("nusa · Rp 5 · 3.1k tok · 42 tok/s"), medium[0]);
+});
+
+test("status bar context gauge shifts tone across usage thresholds", () => {
+  const taggedTheme = {
+    getColorMode: () => "truecolor",
+    bold: (text: string) => text,
+    italic: (text: string) => text,
+    fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
+  } as unknown as Theme;
+  const lineFor = (percent: number | null) =>
+    statusBarLines({ ...bar, context: { tokens: 1, contextWindow: 1_000_000, percent }, statuses: [] }, 400, taggedTheme)[0]!;
+
+  assert.ok(lineFor(20).includes("<success>━</success><borderMuted>─────</borderMuted>"));
+  assert.ok(lineFor(55).includes("<accent>━━━</accent><borderMuted>───</borderMuted>"));
+  assert.ok(lineFor(80).includes("<warning>━━━━━</warning><borderMuted>─</borderMuted> <warning>80.0%/1M</warning>"));
+  assert.ok(lineFor(95).includes("<error>━━━━━━</error><borderMuted></borderMuted> <error>95.0%/1M</error>"));
+  assert.ok(lineFor(null).includes("<dim>──────</dim> <muted>?/1M</muted>"));
 });
 
 test("status bar moves the meter to its own line when both don't fit", () => {
   const lines = statusBarLines(bar, 60, theme).map(plain);
   assert.equal(lines.length, 2);
-  assert.ok(lines[1].startsWith("nusa"), lines[1]);
+  assert.ok(lines[1]!.startsWith("nusa"), lines[1]);
   for (const line of statusBarLines(bar, 20, theme).map(plain)) assert.ok([...line].length <= 20, line);
+});
+
+test("session_start registers the orbital emerald working indicator", () => {
+  const run = (uiTheme?: Partial<Theme>) => {
+    const handlers: Record<string, (event: unknown, ctx?: unknown) => void> = {};
+    let indicator: { frames?: string[]; intervalMs?: number } | undefined;
+    brand({
+      events: { on: () => {} },
+      on: (name: string, fn: (event: unknown, ctx?: unknown) => void) => {
+        handlers[name] = fn;
+      },
+    } as unknown as ExtensionAPI);
+    handlers.session_start!(
+      { reason: "startup" },
+      {
+        mode: "tui",
+        cwd: tmpdir(),
+        model: { name: "m", provider: "p" },
+        sessionManager: {
+          getEntries: () => [],
+          getSessionFile: () => undefined,
+          getSessionDir: () => join(tmpdir(), "nusacode-no-such-dir"),
+        },
+        ui: {
+          theme: uiTheme,
+          setFooter: () => {},
+          setHeader: () => {},
+          setHiddenThinkingLabel: () => {},
+          setWorkingIndicator: (opts: { frames?: string[]; intervalMs?: number }) => {
+            indicator = opts;
+          },
+        },
+      },
+    );
+    return indicator;
+  };
+
+  const dark = run({ getColorMode: () => "truecolor", appearance: "dark" } as unknown as Theme);
+  const light = run({ getColorMode: () => "truecolor", appearance: "light" } as unknown as Theme);
+  assert.ok(dark && light);
+  assert.equal(dark.intervalMs, 80);
+  assert.equal(dark.frames?.length, 12);
+  for (const frame of dark.frames!) {
+    assert.match(plain(frame), /^[●•·]{3}$/);
+    assert.match(frame, /\x1b\[38;/, "frames carry OKLCH ANSI colours");
+  }
+  assert.notDeepEqual(dark.frames, light.frames, "indicator palette adapts to light theme");
 });
 
 test("status bar shows optional parts only when they apply", () => {

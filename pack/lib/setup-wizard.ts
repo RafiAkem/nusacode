@@ -12,10 +12,11 @@
  * terminal: see pack/test/setup-wizard.test.ts.
  */
 import type { Component } from "@earendil-works/pi-tui";
-import { foregroundAnsi, matchesKey, parseColor, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { foregroundAnsi, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { messages } from "./i18n.ts";
-import { renderSplash, SPLASH_MS, SPLASH_SETTLED_MS } from "./splash.ts";
+import { brandPalette, clamp01, styleHints, themeAppearance } from "./palette.ts";
+import { renderSplash, SPLASH_MS } from "./splash.ts";
 
 const m = messages(
   { setup: "setup", step: "step {n} of {total}", exit: "ctrl+c exit setup" },
@@ -24,18 +25,19 @@ const m = messages(
 
 export const WIZARD_TICK_MS = 40;
 /** Splash into the first step, and one step into the next. */
-export const SPLASH_DISSOLVE_MS = 420;
-export const STEP_DISSOLVE_MS = 200;
+export const SPLASH_DISSOLVE_MS = 340;
+export const STEP_DISSOLVE_MS = 180;
 
 /** The step column never gets wider than this, so long lines stay readable. */
 const MAX_CONTENT_WIDTH = 84;
 const MIN_MARGIN = 2;
+/** Rows anchored above and below the step content during step-to-step transitions. */
+const CHROME_TOP_ROWS = 5;
+const CHROME_BOTTOM_ROWS = 2;
 
 const RESET = "\x1b[0m";
-const SILVER = parseColor("#dfe8e3");
-const GREEN = parseColor("#4ed899");
 
-export type WizardTheme = Pick<Theme, "fg" | "bold" | "getColorMode">;
+export type WizardTheme = Pick<Theme, "fg" | "bold" | "getColorMode"> & Partial<Pick<Theme, "bg" | "getBgAnsi" | "appearance">>;
 export type StepResult = "done" | "skipped";
 export type WizardOutcome = "completed" | "cancelled";
 
@@ -81,6 +83,8 @@ export interface WizardOptions {
   readonly splash?: boolean;
   readonly splashMs?: number;
   readonly tickMs?: number;
+  /** Clock override for deterministic timing tests. */
+  readonly now?: () => number;
 }
 
 /** The bits of the TUI the wizard needs, so tests can hand it a stand-in. */
@@ -101,19 +105,24 @@ export function contentColumn(width: number): { left: number; width: number } {
 }
 
 /**
- * The step indicator: `✓ API key ── ● Model ── ○ Import ── ○ Ready`. When it does not
+ * Connected progress stepper: `✓ API key ━━ ● Model ── – Import ── ○ Ready`.
+ * Completed steps fill their outgoing track in emerald; when the rail does not
  * fit, it shrinks to the current step's name.
  */
 export function stepIndicator(labels: readonly string[], states: readonly StepState[], theme: WizardTheme, width: number): string {
   const mark = (state: StepState): string => ({ done: "✓", current: "●", skipped: "–", todo: "○" })[state];
-  const parts = labels.map((label, i) => {
+  const segments: string[] = [];
+  for (let i = 0; i < labels.length; i++) {
     const state = states[i] ?? "todo";
-    const text = `${mark(state)} ${label}`;
-    if (state === "current") return theme.bold(theme.fg("accent", text));
-    if (state === "done") return theme.fg("success", text);
-    return theme.fg("dim", text);
-  });
-  const full = parts.join(theme.fg("dim", " ── "));
+    const text = `${mark(state)} ${labels[i]}`;
+    if (state === "current") segments.push(theme.bold(theme.fg("accent", text)));
+    else if (state === "done") segments.push(theme.fg("success", text));
+    else segments.push(theme.fg("dim", text));
+    if (i < labels.length - 1) {
+      segments.push(state === "done" ? theme.fg("success", " ━━ ") : theme.fg("borderMuted", " ── "));
+    }
+  }
+  const full = segments.join("");
   if (visibleWidth(full) <= width) return full;
   const current = Math.max(0, states.indexOf("current"));
   return theme.bold(theme.fg("accent", `● ${labels[current] ?? ""}`));
@@ -139,9 +148,13 @@ export function renderFrame(input: FrameInput): string[] {
   const indent = " ".repeat(column.left);
   const line = (text = ""): string => pad(indent + truncateToWidth(text, column.width, "…"), w);
   const mode = theme.getColorMode();
+  const palette = brandPalette(themeAppearance(theme));
 
   const current = Math.max(0, input.states.indexOf("current"));
-  const brand = `${theme.bold(`${foregroundAnsi(SILVER, mode)}Nusa${foregroundAnsi(GREEN, mode)}Code${RESET}`)} ${theme.fg("muted", m("setup"))}`;
+  const wordmark = theme.bold(
+    `${foregroundAnsi(palette.wordSilver, mode)}Nusa${foregroundAnsi(palette.wordEmerald, mode)}Code${RESET}`,
+  );
+  const brand = `${theme.fg("accent", "◆ ")}${wordmark} ${theme.fg("muted", m("setup"))}`;
   const counter = theme.fg("dim", m("step", { n: current + 1, total: input.labels.length }));
   const gap = column.width - visibleWidth(brand) - visibleWidth(counter);
   const top = gap >= 2 ? `${brand}${" ".repeat(gap)}${counter}` : brand;
@@ -149,7 +162,7 @@ export function renderFrame(input: FrameInput): string[] {
   const header = [
     line(),
     line(top),
-    line(theme.fg("dim", "─".repeat(column.width))),
+    line(theme.fg("border", "─".repeat(column.width))),
     line(stepIndicator(input.labels, input.states, theme, column.width)),
     line(),
     line(theme.bold(input.title)),
@@ -159,7 +172,10 @@ export function renderFrame(input: FrameInput): string[] {
   }
   header.push(line());
 
-  const footer = [line(), line(theme.fg("dim", input.hints))];
+  const footer = [
+    line(theme.fg("borderMuted", "─".repeat(column.width))),
+    line(styleHints(input.hints, theme)),
+  ];
   const room = Math.max(0, h - header.length - footer.length);
   const body = input.body(column.width, room).slice(0, room).map((row) => line(row));
   const rows = [...header, ...body];
@@ -170,25 +186,96 @@ export function renderFrame(input: FrameInput): string[] {
   return rows;
 }
 
-/** Stable per-row jitter in [0, 1), so the dissolve edge is ragged but repeatable. */
-function rowNoise(y: number): number {
-  const v = Math.imul(y ^ 0x9e3779b9, 2654435761);
-  return ((v ^ (v >>> 15)) >>> 0) / 4294967296;
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 }
 
-/** Rows flip from one frame to the other, top first, with a ragged edge. */
-export function dissolve(from: readonly string[], to: readonly string[], progress: number, height: number): string[] {
-  const t = Math.min(1, Math.max(0, progress));
-  const eased = t * t * (3 - 2 * t);
+/** Soft glowing emerald leading scan-line across the content column for the splash curtain wipe. */
+function scanLine(width: number, theme: WizardTheme): string {
+  const column = contentColumn(width);
+  const indent = " ".repeat(column.left);
+  const edge = column.width >= 12 ? Math.min(4, Math.floor(column.width / 6)) : 0;
+  const core = column.width - edge * 2;
+  const bar =
+    edge > 0
+      ? `${theme.fg("border", "─".repeat(edge))}${theme.fg("accent", "─".repeat(core))}${theme.fg("border", "─".repeat(edge))}`
+      : theme.fg("accent", "─".repeat(column.width));
+  return pad(indent + bar, width);
+}
+
+/**
+ * Luminous curtain wipe: rows sweep cleanly top-to-bottom from `from` to `to`
+ * along a cubic ease-in-out curve, optionally drawing `accentLine` at the frontier.
+ */
+export function dissolve(
+  from: readonly string[],
+  to: readonly string[],
+  progress: number,
+  height: number,
+  accentLine?: string,
+): string[] {
+  const t = clamp01(progress);
   const out: string[] = [];
+  if (t <= 0) {
+    for (let y = 0; y < height; y++) out.push(from[y] ?? to[y] ?? "");
+    return out;
+  }
+  if (t >= 1) {
+    for (let y = 0; y < height; y++) out.push(to[y] ?? from[y] ?? "");
+    return out;
+  }
+  const cut = Math.min(height - 1, Math.floor(easeInOutCubic(t) * height));
   for (let y = 0; y < height; y++) {
-    const threshold = 0.78 * (y / Math.max(1, height - 1)) + 0.22 * rowNoise(y);
-    out.push((eased >= threshold && t > 0 ? to[y] : from[y]) ?? to[y] ?? "");
+    if (accentLine !== undefined && y === cut) {
+      out.push(accentLine);
+    } else {
+      out.push((y < cut ? to[y] : from[y]) ?? to[y] ?? "");
+    }
+  }
+  return out;
+}
+
+/**
+ * Transitions only the step content band `[bodyStart, bodyEnd)` from `from` to `to`
+ * while keeping the persistent header (`< bodyStart`) and footer (`>= bodyEnd`)
+ * anchored to `to`.
+ */
+export function transitionBody(
+  from: readonly string[],
+  to: readonly string[],
+  progress: number,
+  bodyStart: number,
+  bodyEnd: number,
+): string[] {
+  const height = to.length;
+  const start = Math.max(0, Math.min(height, bodyStart));
+  const end = Math.max(start, Math.min(height, bodyEnd));
+  const t = clamp01(progress);
+  const span = end - start;
+  const out: string[] = [];
+  if (t <= 0) {
+    for (let y = 0; y < height; y++) {
+      out.push((y >= start && y < end ? from[y] : to[y]) ?? to[y] ?? "");
+    }
+    return out;
+  }
+  if (t >= 1 || span === 0) {
+    for (let y = 0; y < height; y++) out.push(to[y] ?? from[y] ?? "");
+    return out;
+  }
+  const cut = start + Math.floor(easeInOutCubic(t) * span);
+  for (let y = 0; y < height; y++) {
+    if (y < start || y >= end) {
+      out.push(to[y] ?? "");
+    } else {
+      out.push((y < cut ? to[y] : from[y]) ?? to[y] ?? "");
+    }
   }
   return out;
 }
 
 type Phase = "splash" | "dissolve" | "step" | "done";
+type DissolveMode = "splash" | "step";
 
 export class SetupWizard implements Component {
   private readonly tui: WizardTui;
@@ -196,13 +283,15 @@ export class SetupWizard implements Component {
   private readonly definitions: readonly StepDefinition[];
   private readonly finish: (outcome: WizardOutcome) => void;
   private readonly splashMs: number;
+  private readonly now: () => number;
   private readonly states: StepState[];
   private phase: Phase;
-  private phaseStartedAt = performance.now();
+  private phaseStartedAt: number;
   private index = -1;
   private step: SetupStep | null = null;
-  /** The frame to dissolve away from, and how long the dissolve takes. */
+  /** The frame to transition away from, how it transitions, and how long it takes. */
   private from: string[] = [];
+  private dissolveMode: DissolveMode = "splash";
   private dissolveMs = SPLASH_DISSOLVE_MS;
   private lastFrame: string[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -219,6 +308,8 @@ export class SetupWizard implements Component {
     this.definitions = definitions;
     this.finish = finish;
     this.splashMs = options.splashMs ?? SPLASH_MS;
+    this.now = options.now ?? (() => performance.now());
+    this.phaseStartedAt = this.now();
     this.states = definitions.map(() => "todo");
     this.phase = options.splash === false ? "step" : "splash";
     if (this.phase === "step") this.advanceTo(0, false);
@@ -236,16 +327,14 @@ export class SetupWizard implements Component {
   }
 
   private elapsed(): number {
-    return performance.now() - this.phaseStartedAt;
+    return this.now() - this.phaseStartedAt;
   }
 
   private tick(): void {
     if (this.phase === "done") return;
     if (this.phase === "splash") {
-      const elapsed = this.elapsed();
-      if (elapsed >= this.splashMs) this.leaveSplash();
-      // The splash is a still frame once settled; repainting it then is wasted work.
-      else if (elapsed < SPLASH_SETTLED_MS + WIZARD_TICK_MS) this.tui.requestRender();
+      if (this.elapsed() >= this.splashMs) this.leaveSplash();
+      else this.tui.requestRender();
       return;
     }
     if (this.phase === "dissolve") {
@@ -260,11 +349,11 @@ export class SetupWizard implements Component {
   private leaveSplash(): void {
     if (this.phase !== "splash") return;
     this.from = this.lastFrame;
-    this.advanceTo(0, true, SPLASH_DISSOLVE_MS);
+    this.advanceTo(0, true, "splash");
   }
 
   /** Mount the first step at or after `start` that does not skip itself. */
-  private advanceTo(start: number, animate: boolean, dissolveMs = STEP_DISSOLVE_MS): void {
+  private advanceTo(start: number, animate: boolean, mode: DissolveMode = "step"): void {
     this.step?.dispose?.();
     this.step = null;
     let next = start;
@@ -280,24 +369,25 @@ export class SetupWizard implements Component {
     const host: StepHost = {
       theme: this.theme,
       requestRender: () => this.tui.requestRender(),
-      now: () => performance.now(),
+      now: () => this.now(),
       finish: (result) => {
         // A step finishes once; a late timer or a double keypress must not skip ahead.
         if (settled || this.index !== next || this.phase === "done") return;
         settled = true;
         this.states[next] = result === "skipped" ? "skipped" : "done";
         this.from = this.lastFrame;
-        this.advanceTo(next + 1, true);
+        this.advanceTo(next + 1, true, "step");
       },
     };
     this.step = definition.create(host);
     if (animate && this.from.length > 0) {
       this.phase = "dissolve";
-      this.dissolveMs = dissolveMs;
+      this.dissolveMode = mode;
+      this.dissolveMs = mode === "splash" ? SPLASH_DISSOLVE_MS : STEP_DISSOLVE_MS;
     } else {
       this.phase = "step";
     }
-    this.phaseStartedAt = performance.now();
+    this.phaseStartedAt = this.now();
     this.tui.requestRender();
   }
 
@@ -308,7 +398,7 @@ export class SetupWizard implements Component {
     const h = Math.max(1, this.tui.terminal.rows);
     let frame: string[];
     if (this.phase === "splash") {
-      frame = renderSplash(w, h, this.elapsed(), this.theme.getColorMode());
+      frame = renderSplash(w, h, this.elapsed(), this.theme.getColorMode(), themeAppearance(this.theme));
     } else if (this.phase === "done" || !this.step) {
       frame = this.lastFrame.length === h ? this.lastFrame : new Array<string>(h).fill(" ".repeat(w));
     } else {
@@ -326,10 +416,18 @@ export class SetupWizard implements Component {
       });
       // A resize mid-dissolve leaves the old frame the wrong shape; just cut to the new one.
       const shapeMatches = this.from.length === h && visibleWidth(this.from[0] ?? "") === w;
-      frame =
-        this.phase === "dissolve" && shapeMatches
-          ? dissolve(this.from, target, this.elapsed() / this.dissolveMs, h)
-          : target;
+      if (this.phase === "dissolve" && shapeMatches) {
+        const progress = this.elapsed() / this.dissolveMs;
+        if (this.dissolveMode === "splash") {
+          frame = dissolve(this.from, target, progress, h, scanLine(w, this.theme));
+        } else {
+          const bodyStart = Math.min(CHROME_TOP_ROWS, h);
+          const bodyEnd = Math.max(bodyStart, h - CHROME_BOTTOM_ROWS);
+          frame = transitionBody(this.from, target, progress, bodyStart, bodyEnd);
+        }
+      } else {
+        frame = target;
+      }
       if (this.phase === "dissolve") {
         // Keep the target, not the blend, as the frame the next dissolve starts from.
         this.lastFrame = target;

@@ -101,6 +101,30 @@ test("an enlarged image replaces the thumbnails under a title", () => {
   assert.ok(lines[0].includes("Image #2 · shot.png") && lines[0].includes("esc close") && lines[0].includes("alt+o open full size"));
 });
 
+test("stripLines styles keyboard hints via styleHints without altering visible text", () => {
+  const fgCodes: Record<string, string> = {
+    accent: "\x1b[38;2;90;232;167m",
+    muted: "\x1b[38;2;147;179;164m",
+    dim: "\x1b[38;2;109;139;126m",
+    border: "\x1b[38;2;56;84;72m",
+  };
+  const styledTheme = {
+    fg: (color: string, text: string) => `${fgCodes[color] ?? ""}${text}\x1b[39m`,
+    bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+  };
+  const strip = stripLines(view(), 80, styledTheme, "alt+i");
+  assert.equal(plain(strip[5]), "alt+i to enlarge · alt+o open full size");
+  assert.ok(strip[5].includes(`${fgCodes.muted}alt+i\x1b[39m${fgCodes.dim} to enlarge\x1b[39m`));
+  assert.ok(strip[5].includes(`${fgCodes.border} · \x1b[39m`));
+  assert.ok(strip[5].includes(`${fgCodes.muted}alt+o\x1b[39m${fgCodes.dim} open full size\x1b[39m`));
+
+  const enlarged = stripLines(view({ enlarged: { title: "Image #2 · shot.png", rows: ["BIG1"] } }), 100, styledTheme, "alt+i");
+  assert.equal(plain(enlarged[0]), "Image #2 · shot.png  alt+i next · alt+o open full size · esc close");
+  assert.ok(enlarged[0].includes(`${fgCodes.muted}alt+i\x1b[39m${fgCodes.dim} next\x1b[39m`));
+  assert.ok(enlarged[0].includes(`${fgCodes.muted}alt+o\x1b[39m${fgCodes.dim} open full size\x1b[39m`));
+  assert.ok(enlarged[0].includes(`${fgCodes.muted}esc\x1b[39m${fgCodes.dim} close\x1b[39m`));
+});
+
 type Handler = (event: any, ctx: any) => any;
 
 /** The extension against a fake pi and a fake prompt box. */

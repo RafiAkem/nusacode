@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { answersText, AskPanel, normalizeQuestions, type AskResult, type Question } from "../lib/ask-panel.ts";
 import { askBody, callTarget } from "../extensions/tools-view.ts";
 
@@ -106,4 +107,62 @@ test("the transcript card names the first question and lists the answers", () =>
   const rows = askBody({ details: { answers: [{ question: "Which framework?", picked: ["Jest"] }] } }, theme);
   assert.deepEqual(rows, ["Which framework?", "  → Jest"]);
   assert.equal(askBody({ details: { dismissed: true, answers: [] } }, theme), undefined);
+});
+
+test("active rows get a full-width selection highlight and (Recommended) gets success styling when theme.bg is provided", () => {
+  const SELECTED_BG = "\x1b[48;2;24;54;42m";
+  const fgCodes: Record<string, string> = {
+    accent: "\x1b[38;2;90;232;167m",
+    success: "\x1b[38;2;64;208;128m",
+    text: "\x1b[38;2;238;246;242m",
+    muted: "\x1b[38;2;147;179;164m",
+    dim: "\x1b[38;2;109;139;126m",
+    border: "\x1b[38;2;56;84;72m",
+    borderMuted: "\x1b[38;2;36;58;49m",
+  };
+  const richTheme = {
+    fg: (color: string, text: string) => `${fgCodes[color] ?? ""}${text}\x1b[39m`,
+    bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+    bg: (color: string, text: string) => (color === "selectedBg" ? `${SELECTED_BG}${text}\x1b[49m` : text),
+    getBgAnsi: (color: string) => (color === "selectedBg" ? SELECTED_BG : ""),
+  };
+  const panel = new AskPanel([framework], richTheme, () => {});
+  const lines = panel.render(50);
+  assert.deepEqual([...new Set(lines.map((line) => visibleWidth(line)))], [50]);
+
+  const activeRow = lines.find((line) => plain(line).includes("1. Vitest (Recommended)"));
+  const inactiveRow = lines.find((line) => plain(line).includes("2. Jest"));
+  assert.ok(activeRow && inactiveRow);
+
+  // Full-width selectedBg spans the entire inner width (50 - 4 = 46 columns).
+  const bgMatch = activeRow.match(/\x1b\[48;2;24;54;42m([\s\S]*?)\x1b\[49m/);
+  assert.ok(bgMatch, "active row should carry selectedBg");
+  assert.equal(visibleWidth(bgMatch[1]), 46);
+  assert.ok(!inactiveRow.includes(SELECTED_BG), "inactive row should not carry selectedBg");
+
+  // Main label uses accent+bold when active, while (Recommended) badge uses success.
+  assert.ok(activeRow.includes(`${fgCodes.accent}\x1b[1mVitest\x1b[22m\x1b[39m`));
+  assert.ok(activeRow.includes(`${fgCodes.success}(Recommended)\x1b[39m`));
+
+  // Moving down shifts the highlight to option 2 and keeps (Recommended) styled in success.
+  panel.handleInput(DOWN);
+  const movedLines = panel.render(50);
+  const demotedRow = movedLines.find((line) => plain(line).includes("1. Vitest (Recommended)"));
+  const promotedRow = movedLines.find((line) => plain(line).includes("2. Jest"));
+  assert.ok(demotedRow && promotedRow);
+  assert.ok(!demotedRow.includes(SELECTED_BG));
+  assert.ok(demotedRow.includes(`${fgCodes.text}Vitest\x1b[39m`));
+  assert.ok(demotedRow.includes(`${fgCodes.success}(Recommended)\x1b[39m`));
+  assert.ok(promotedRow.includes(SELECTED_BG));
+
+  // Truncated active rows re-apply selectedBg after truncateToWidth's \x1b[0m reset.
+  const narrowPanel = new AskPanel(
+    [{ question: "Pick?", options: [{ label: "A very long option label that must truncate (Recommended)" }, { label: "Short" }] }],
+    richTheme,
+    () => {},
+  );
+  const narrowLines = narrowPanel.render(30);
+  assert.deepEqual([...new Set(narrowLines.map((line) => visibleWidth(line)))], [30]);
+  const truncatedActive = narrowLines.find((line) => plain(line).includes("1. A very"));
+  assert.ok(truncatedActive && truncatedActive.includes(`\x1b[0m${SELECTED_BG}`));
 });

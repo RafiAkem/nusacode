@@ -20,6 +20,7 @@
 - `/undo` puts back the files the agent changed in its last prompt, and `/undo list` shows what can be undone. It covers the agent's own `write` and `edit` tools, not shell commands or subagents.
 
 ### Changed
+- Redesigned the terminal UI and animations around an adaptive dark/light OKLCH NusaGate palette: sculptural bevel-lit N logo with orbital spiral gather, comet light spill, metallic sheen, scan-line wizard dissolve, connected step rail, full-width selection bars, architectural footer context gauge, 3-cell emerald orbital working indicator, and live animated pending tool cards with header/body dividers and path spotlighting.
 - The update notice on the welcome screen shows a new release the next time NusaCode starts, instead of up to a day later. NusaCode asks npm on every start, still without delaying it.
 - Which models take images now comes from NusaGate's catalog, so new models are marked `(vision)` without a NusaCode update. GPT 6.1 Terra is the first.
 - NusaCode no longer sends `reasoning_effort`, which NusaGate asks clients not to send, even if an older `models.json` in the NusaCode home asks for it. DeepSeek's thinking switch in `/thinking` still works.

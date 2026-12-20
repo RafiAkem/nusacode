@@ -15,6 +15,7 @@ import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
 import { messages } from "../lib/i18n.ts";
+import { formatPathTarget, themeAppearance, toolSpinnerFrame } from "../lib/palette.ts";
 
 const t = messages(
   {
@@ -64,7 +65,7 @@ const t = messages(
 );
 
 type ResultLike = { content?: { type: string; text?: string }[]; details?: Record<string, unknown> };
-type Colors = Pick<Theme, "fg" | "bold" | "bg">;
+type Colors = Pick<Theme, "fg" | "bold" | "bg"> & Partial<Pick<Theme, "getBgAnsi">>;
 
 /** "120ms", "1.4s", "1m 5s". */
 export function formatDuration(ms: number): string {
@@ -121,7 +122,7 @@ export function callTarget(args: unknown): string {
   const input = (typeof args === "object" && args !== null ? args : {}) as Record<string, unknown>;
   const questions = input.questions;
   if (Array.isArray(questions) && questions.length > 0) {
-    const first = String((questions[0] as { question?: unknown })?.question ?? "").replace(/s+/g, " ").trim();
+    const first = String((questions[0] as { question?: unknown })?.question ?? "").replace(/\s+/g, " ").trim();
     return questions.length > 1 ? t("moreQuestions", { first, count: questions.length - 1 }) : first;
   }
   for (const key of ["file_path", "path", "command", "pattern", "prompt", "description"]) {
@@ -165,19 +166,44 @@ export function diffRows(diff: string, width: number, theme: Colors, highlight: 
     const chunks = wrapTextWithAnsi(highlight(rest.replace(/\t/g, "   ")), codeWidth);
     const color = sign === "+" ? "toolDiffAdded" : "toolDiffRemoved";
     const bg = sign === "+" ? "toolSuccessBg" : "toolErrorBg";
+    const bgAnsi = sign !== " " && typeof theme.getBgAnsi === "function" ? theme.getBgAnsi(bg) : "";
     return (chunks.length ? chunks : [""]).map((chunk, i) => {
-      const gutter = i === 0 ? `${theme.fg("dim", num.trim().padStart(4))} ${sign === " " ? " " : theme.fg(color, sign)} ` : " ".repeat(GUTTER);
-      const row = fit(truncateToWidth(gutter + chunk, width, "…"));
-      return sign === " " ? row : theme.bg(bg, row);
+      const gutter =
+        i === 0
+          ? `${theme.fg("dim", num.trim().padStart(4))} ${sign === " " ? " " : theme.fg(color, theme.bold(sign))} `
+          : " ".repeat(GUTTER);
+      const raw = gutter + chunk;
+      const fitted = visibleWidth(raw) > width ? truncateToWidth(raw, width, "…") : raw;
+      const row = fit(fitted);
+      if (sign === " ") return row;
+      const safe = bgAnsi ? row.replace(/\x1b\[0?m/g, (seq) => `${seq}${bgAnsi}`) : row;
+      return theme.bg(bg, safe);
     });
   });
 }
 
+function diffCounts(diff: string): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+")) added += 1;
+    else if (line.startsWith("-")) removed += 1;
+  }
+  return { added, removed };
+}
+
+/** Concise coloured `+N -M` counts for a diff. */
+export function diffStats(diff: string, theme: Pick<Theme, "fg" | "bold">): string {
+  const { added, removed } = diffCounts(diff);
+  const parts: string[] = [];
+  if (added > 0) parts.push(theme.fg("toolDiffAdded", theme.bold(`+${added}`)));
+  if (removed > 0) parts.push(theme.fg("toolDiffRemoved", theme.bold(`-${removed}`)));
+  return parts.join(" ");
+}
+
 /** "Added 8 lines, removed 6 lines" for a diff. */
 export function diffSummary(diff: string): string {
-  const lines = diff.split("\n");
-  const added = lines.filter((line) => line.startsWith("+")).length;
-  const removed = lines.filter((line) => line.startsWith("-")).length;
+  const { added, removed } = diffCounts(diff);
   if (removed === 0) return t("added", { added: plural(added, LINES) });
   return t("addedRemoved", { added: plural(added, LINES), removed: plural(removed, LINES) });
 }
@@ -202,51 +228,66 @@ export type Card = {
   open: boolean;
   /** pi's own rendering of the result, for the card body. */
   body: string[];
+  /** Optional custom status glyph (e.g. animated spinner frame while pending). */
+  spinner?: string;
 };
 
 // Declared before use by ToolCard.render at runtime.
 const ICONS: Record<CardState, string> = { pending: "⠇", done: "✓", error: "✗" };
+const ANSI_ESCAPE = /\x1b\[/;
 
 /** The card as lines, `indent` columns in from the left edge. */
 export function cardLines(card: Card, width: number, theme: Colors, indent = 1): string[] {
+  const rawIcon = card.spinner ?? ICONS[card.state];
   const inner = width - indent * 2 - 2; // minus the margins and the two border characters
-  if (inner < 8) return [truncateToWidth(`${ICONS[card.state]} ${card.name} ${card.target}`, width, "…")];
+  if (inner < 8) return [truncateToWidth(`${rawIcon} ${card.name} ${card.target}`, width, "…")];
   const pad = " ".repeat(indent);
-  const borderColor = card.state === "error" ? "error" : card.state === "pending" ? "accent" : "borderMuted";
+  const borderColor = card.state === "error" ? "error" : card.state === "pending" ? "accent" : "border";
   const edge = (text: string) => theme.fg(borderColor, text);
   const iconColor = card.state === "error" ? "error" : card.state === "pending" ? "accent" : "success";
+  const icon = card.spinner && ANSI_ESCAPE.test(card.spinner) ? card.spinner : theme.fg(iconColor, rawIcon);
 
   const open = card.open || card.state === "error";
   const arrow = open ? "▾" : "▸";
-  const left = `${theme.fg(iconColor, ICONS[card.state])} ${theme.fg("toolTitle", theme.bold(card.name))}${card.target ? ` ${theme.fg("muted", card.target)}` : ""}`;
-  const right = theme.fg("dim", card.summary ? `${card.summary} ${arrow}` : arrow);
+  const target = card.target ? ` ${formatPathTarget(card.target, theme)}` : "";
+  const left = `${icon} ${theme.fg("toolTitle", theme.bold(card.name))}${target}`;
+  const right = card.summary
+    ? ANSI_ESCAPE.test(card.summary)
+      ? `${card.summary} ${theme.fg("dim", arrow)}`
+      : theme.fg("dim", `${card.summary} ${arrow}`)
+    : theme.fg("dim", arrow);
   const room = inner - 2; // one space of padding either side
   const rightWidth = visibleWidth(right);
   const leftFit = truncateToWidth(left, Math.max(1, room - rightWidth - 1), "…");
   const gap = Math.max(1, room - visibleWidth(leftFit) - rightWidth);
   const row = (content: string) => {
-    const fill = Math.max(0, inner - 2 - visibleWidth(content));
-    return `${pad}${edge("│")} ${content}${" ".repeat(fill)} ${edge("│")}`;
+    const fitted = visibleWidth(content) > room ? truncateToWidth(content, room, "…") : content;
+    const fill = Math.max(0, room - visibleWidth(fitted));
+    return `${pad}${edge("│")} ${fitted}${" ".repeat(fill)} ${edge("│")}`;
   };
 
   const lines = [`${pad}${edge(`╭${"─".repeat(inner)}╮`)}`, row(leftFit + " ".repeat(gap) + right)];
-  if (open) {
-    for (const line of card.body) lines.push(row(truncateToWidth(line, room, "…")));
+  if (open && card.body.length > 0) {
+    lines.push(`${pad}${edge("├")}${theme.fg("borderMuted", "─".repeat(inner))}${edge("┤")}`);
+    for (const line of card.body) lines.push(row(line));
   }
   lines.push(`${pad}${edge(`╰${"─".repeat(inner)}╯`)}`);
   return lines;
 }
 
 type View = { result: ResultLike; expanded: boolean; isError: boolean; durationMs: number | undefined; body: Component | undefined };
+type CardRowState = { view?: View; startedAt?: number; tick?: number };
+
+const PENDING_TICK_MS = 100;
 
 /** Drawn by renderCall; reads the outcome that renderResult left in the row's shared state. */
 class ToolCard implements Component {
   private name: string;
   private args: unknown;
   private theme: Theme;
-  private state: { view?: View };
+  private state: CardRowState;
   private indent: number;
-  constructor(name: string, args: unknown, theme: Theme, state: { view?: View }, indent: number) {
+  constructor(name: string, args: unknown, theme: Theme, state: CardRowState, indent: number) {
     this.name = name;
     this.args = args;
     this.theme = theme;
@@ -262,6 +303,7 @@ class ToolCard implements Component {
     const asked = this.name === "ask" && view && !view.isError ? askBody(view.result, this.theme) : undefined;
     if (asked) body = asked;
     const diff = view && !view.isError ? changeDiff(this.name, this.args, view.result) : undefined;
+    let stats = "";
     if (diff !== undefined) {
       // A change is shown as a diff: in full when expanded, a preview otherwise.
       const lang = getLanguageFromPath(callTarget(this.args));
@@ -270,16 +312,38 @@ class ToolCard implements Component {
         const hidden = body.length - DIFF_PREVIEW_LINES;
         body = [...body.slice(0, DIFF_PREVIEW_LINES), this.theme.fg("dim", t("moreLines", { count: hidden }))];
       }
-      body.unshift(this.theme.fg("muted", diffSummary(diff)));
+      stats = diffStats(diff, this.theme);
+      const heading = stats
+        ? `${this.theme.fg("muted", diffSummary(diff))}  ${stats}`
+        : this.theme.fg("muted", diffSummary(diff));
+      body.unshift(heading);
     }
+
+    const mode = typeof this.theme.getColorMode === "function" ? this.theme.getColorMode() : "truecolor";
+    const spinner = !view ? toolSpinnerFrame(this.state.tick ?? 0, mode, themeAppearance(this.theme)) : undefined;
+    const elapsed = !view && this.state.startedAt !== undefined ? Math.max(0, Date.now() - this.state.startedAt) : undefined;
+    const liveSummary = elapsed !== undefined && elapsed >= 100 ? formatDuration(elapsed) : "";
+    const duration = view?.durationMs === undefined ? undefined : formatDuration(view.durationMs);
+    const summary =
+      this.name === "ask" && view && !view.isError
+        ? askSummary(view.result)
+        : diff !== undefined && stats
+          ? [stats, duration ? this.theme.fg("dim", duration) : ""].filter(Boolean).join(this.theme.fg("dim", " · "))
+          : view && !view.isError
+            ? summaryText(this.name, view.result, view.durationMs)
+            : view
+              ? summaryText("", undefined, view.durationMs)
+              : liveSummary;
+
     return cardLines(
       {
         name: this.name,
         target: callTarget(this.args),
         state: !view ? "pending" : view.isError ? "error" : "done",
-        summary: this.name === "ask" && view && !view.isError ? askSummary(view.result) : view && !view.isError ? summaryText(this.name, view.result, view.durationMs) : view ? summaryText("", undefined, view.durationMs) : "",
+        summary,
         open: (view?.expanded ?? false) || diff !== undefined || asked !== undefined,
         body,
+        spinner,
       },
       width,
       this.theme,
@@ -294,6 +358,66 @@ const EMPTY: Component = { render: () => [], invalidate() {} };
 const TOOLS = new Set(["ask", "read", "bash", "powershell", "grep", "find", "ls", "edit", "write"]);
 
 export default function toolsView(pi: ExtensionAPI) {
+  const pending = new Map<unknown, { invalidate: () => void; state: CardRowState }>();
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let tick = 0;
+
+  const stopTimer = () => {
+    if (!timer) return;
+    clearInterval(timer);
+    timer = null;
+  };
+
+  const clearPending = () => {
+    for (const entry of pending.values()) entry.state.startedAt = undefined;
+    pending.clear();
+    stopTimer();
+  };
+
+  const untrackPending = (key: unknown, state?: CardRowState) => {
+    const entry = pending.get(key);
+    if (entry) {
+      entry.state.startedAt = undefined;
+      pending.delete(key);
+      if (pending.size === 0) stopTimer();
+    }
+    if (state) state.startedAt = undefined;
+  };
+
+  const startTimer = () => {
+    if (timer) return;
+    timer = setInterval(() => {
+      if (pending.size === 0) {
+        stopTimer();
+        return;
+      }
+      tick += 1;
+      for (const [key, entry] of [...pending.entries()]) {
+        if (entry.state.view) {
+          untrackPending(key, entry.state);
+          continue;
+        }
+        entry.state.tick = tick;
+        entry.invalidate?.();
+      }
+    }, PENDING_TICK_MS);
+    timer.unref?.();
+  };
+
+  const trackPending = (key: unknown, invalidate: () => void, state: CardRowState) => {
+    if (state.startedAt === undefined) state.startedAt = Date.now();
+    state.tick = tick;
+    pending.set(key, { invalidate, state });
+    startTimer();
+  };
+
+  pi.on("tool_execution_end", (event) => {
+    untrackPending(event.toolCallId);
+  });
+  pi.on("agent_end", clearPending);
+  pi.on("session_start", clearPending);
+  pi.on("session_shutdown", clearPending);
+
   pi.registerToolRenderer((toolName, next) => {
     const base = next();
     const name = toolName.toLowerCase();
@@ -303,21 +427,32 @@ export default function toolsView(pi: ExtensionAPI) {
       ...(base ?? {}),
       renderShell: "self",
       renderCall: (args, theme, context) => {
-        const state = context.state as { view?: View };
+        const state = context.state as CardRowState;
+        const key = context.toolCallId || state;
+        if (!state.view && context.isPartial !== false) {
+          trackPending(key, context.invalidate, state);
+        } else {
+          untrackPending(key, state);
+        }
         return new ToolCard(name, args, theme, state, context.outputPad);
       },
       renderResult: (result, options, theme, context) => {
-        const state = context.state as { view?: View };
+        const state = context.state as CardRowState;
+        const key = context.toolCallId || state;
         // Partial results are streaming output: keep the card pending until the call finishes.
-        state.view = options.isPartial
-          ? undefined
-          : {
-              result,
-              expanded: options.expanded,
-              isError: context.isError,
-              durationMs: context.durationMs,
-              body: options.expanded || context.isError ? base?.renderResult?.(result, { ...options, expanded: true }, theme, context) : undefined,
-            };
+        if (options.isPartial) {
+          state.view = undefined;
+          trackPending(key, context.invalidate, state);
+        } else {
+          untrackPending(key, state);
+          state.view = {
+            result,
+            expanded: options.expanded,
+            isError: context.isError,
+            durationMs: context.durationMs,
+            body: options.expanded || context.isError ? base?.renderResult?.(result, { ...options, expanded: true }, theme, context) : undefined,
+          };
+        }
         return EMPTY;
       },
     };
