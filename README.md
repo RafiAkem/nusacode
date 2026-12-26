@@ -74,7 +74,7 @@ what that cost. The session and its costs are real; only the balance is sample d
 | `/topup` | Show your balance and a top-up link |
 | `/budget` | Set a spending limit for the session, or a warning for a single prompt. See [Budget](#budget) |
 | `/model` | Switch model |
-| `/thinking` | Pick how hard the model thinks, or `/thinking high`. `shift+tab` cycles the levels. Only DeepSeek models support it |
+| `/thinking` | Pick how hard the model thinks, or `/thinking high`. `shift+tab` cycles the levels. DeepSeek and GPT models support it |
 | `/skills` | List learned skills, and the ones waiting for your approval. `/skills review` goes through them, and `/skills delete <name>` removes one |
 | `/import-config` | Import skills and instructions from other coding agents |
 | `/setup` | Run first-time setup again: language, API key, default model, import |
@@ -336,9 +336,9 @@ The `/model` list comes from NusaGate's catalog and is cached in `nusagate-model
 resolves at startup before the network finishes. Models that take images are marked `(vision)` in `/model`, as the
 catalog says: every model on NusaGate except DeepSeek V4 Pro, GLM 5.3, Qwen 3.8 27B and Qwen 3.8 Max.
 
-Reasoning models think by default at the gateway. On DeepSeek models `/thinking` turns it on and off; other models
-have no thinking levels, because NusaGate has no setting for how hard they think. Replies can be up to 16,384 tokens
-unless a model is known to allow more.
+Reasoning models think by default at the gateway. On DeepSeek models `/thinking` turns it on and off. On GPT models it
+sets how hard they think, from `low` to `max`; more thinking costs more, because it is billed as output. Other models
+have no thinking levels. Replies can be up to 16,384 tokens, thinking included, unless a model is known to allow more.
 
 An image smaller than 512 pixels in total (such as 16×16) is enlarged before it is sent, because the gateway refuses
 smaller ones. If you know more about a model, say so in

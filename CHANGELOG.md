@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- GPT models had no thinking levels: `/thinking`, and the picker in apps that use `nusacode acp`, only offered "off". They now offer `low` to `max`, and NusaGate gets the level you pick. New chats, and GPT chats from before this change, start at `medium`.
 - In plan and ask mode, quoting an option (`find . "-delete"`) or shortening it hid it from the check, so a command could change files or run a program without asking.
 - `/undo` deleted a file that couldn't be read when the agent changed it, such as one locked by another program. It now leaves it alone and says so.
 - Pictures no longer end a chat with "Request body is above the 10 MB upstream limit": each one is made smaller, and the oldest are left out once they no longer fit.
@@ -31,7 +32,7 @@
 - DeepSeek models may write up to 65,536 tokens per reply, up from 16,384.
 - The update notice on the welcome screen shows a new release the next time NusaCode starts, instead of up to a day later. NusaCode asks npm on every start, still without delaying it.
 - Which models take images now comes from NusaGate's catalog, so new models are marked `(vision)` without a NusaCode update. GPT 6.1 Terra is the first.
-- NusaCode no longer sends `reasoning_effort`, which NusaGate asks clients not to send, even if an older `models.json` in the NusaCode home asks for it. DeepSeek's thinking switch in `/thinking` still works.
+- NusaCode no longer sends `reasoning_effort` to models other than GPT, even if an older `models.json` in the NusaCode home asks for it. DeepSeek's thinking switch in `/thinking` still works.
 - 17 of NusaGate's 21 models are now marked `(vision)` instead of one, each checked with a test image through the gateway. Only DeepSeek V4 Pro, GLM 5.3, Qwen 3.8 27B and Qwen 3.8 Max are text-only. A vision flag in NusaGate's catalog is used if one is added.
 - `/setup` is now one full-screen wizard. It opens with the N forming and a light drawing NusaGate's halo around it, then asks which language NusaCode should use, redrawing itself in each one as you move between them. The API key step shows your balance, a new step picks the default model, showing each one's context window, price in rupiah and dollars, and whether it takes images, the import step is a checklist, and a closing screen sums up what was set. `/import-config` uses the same checklist.
 - `nusacode --version` prints both the NusaCode and the pi version.

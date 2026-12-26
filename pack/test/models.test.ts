@@ -29,7 +29,11 @@ function load(t: { after(fn: () => void): void }, cache?: unknown) {
   const loginOnly: Registered[] = [];
   let publish: (rows: unknown) => void = () => {};
   const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
+  const levels: string[] = [];
+  const settings: { defaultThinkingLevel?: string; modelThinkingLevels?: Record<string, string> } = {};
   models({
+    getSettings: () => settings,
+    setThinkingLevel: (level: string) => levels.push(level),
     on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => {
       handlers[name] = fn;
     },
@@ -43,7 +47,7 @@ function load(t: { after(fn: () => void): void }, cache?: unknown) {
       },
     },
   } as unknown as ExtensionAPI);
-  return { dir, registered, loginOnly, publish, handlers };
+  return { dir, registered, loginOnly, publish, handlers, levels, settings };
 }
 
 const row = (id: string, displayName = id, contextLength = 1000) => ({ id, displayName, contextLength, pricing: {} });
@@ -106,6 +110,42 @@ test("DeepSeek models get pi's thinking switch, never reasoning_effort, and the 
   assert.equal(byId["kimi-k3"].reasoning, false, "reasons at the gateway by default; a thinking level would change nothing");
 });
 
+test("GPT models get levels sent as reasoning_effort, without an off", (t) => {
+  const { registered, handlers } = load(t, { models: [{ ...row("gpt-6.3-astra"), reasoning: true }, { ...row("gpt-9-chat"), reasoning: false }] });
+  const byId = Object.fromEntries(registered[0].models.map((model) => [model.id, model as Record<string, unknown>]));
+  assert.equal(byId["gpt-6.3-astra"].reasoning, true);
+  assert.deepEqual(byId["gpt-6.3-astra"].compat, { thinkingFormat: "openai", supportsReasoningEffort: true });
+  assert.deepEqual(byId["gpt-6.3-astra"].thinkingLevelMap, { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" });
+  assert.equal(byId["gpt-9-chat"].reasoning, false, "the catalog saying it doesn't reason wins");
+  const send = (id: string) =>
+    handlers.before_provider_request({ type: "before_provider_request", payload: { model: id, reasoning_effort: "high" } }, { model: { provider: "nusagate", ...byId[id] } });
+  assert.equal(send("gpt-6.3-astra"), undefined, "the level reaches the gateway");
+  assert.deepEqual(send("gpt-9-chat"), { model: "gpt-9-chat" });
+});
+
+test("a GPT model picked after one without levels starts at the default, not at the lowest level", (t) => {
+  const { handlers, levels, settings } = load(t);
+  const gpt = { provider: "nusagate", id: "gpt-6-luna", reasoning: true };
+  const select = (model: object, previousModel?: object) => handlers.model_select({ type: "model_select", model, previousModel }, {});
+  select(gpt, { provider: "nusagate", id: "glm-5.4", reasoning: false });
+  assert.deepEqual(levels.splice(0), ["medium"]);
+  settings.defaultThinkingLevel = "high";
+  select(gpt, { provider: "nusagate", id: "glm-5.4", reasoning: false });
+  assert.deepEqual(levels.splice(0), ["high"], "the user's own default wins");
+  select(gpt, { provider: "nusagate", id: "deepseek-v4.1-flash", reasoning: true });
+  select({ provider: "nusagate", id: "deepseek-v4.1-flash", reasoning: true }, { ...gpt, reasoning: false });
+  select({ provider: "openai", id: "gpt-6-luna", reasoning: true }, { reasoning: false });
+  assert.deepEqual(levels, [], "a level the last model had carries over, and other models are left alone");
+  const open = (model: object, ...saved: string[]) =>
+    handlers.session_start({ type: "session_start" }, { model, sessionManager: { getBranch: () => saved.map((thinkingLevel) => ({ type: "thinking_level_change", thinkingLevel })) } });
+  open(gpt, "off");
+  assert.deepEqual(levels.splice(0), ["high"], "a chat saved before GPT had levels");
+  open(gpt, "off", "low");
+  open(gpt);
+  open({ provider: "nusagate", id: "deepseek-v4.1-flash", reasoning: true }, "off");
+  assert.deepEqual(levels, [], "a level that was chosen stays");
+});
+
 test("the catalog's reasoning flag is read and cached", (t) => {
   assert.deepEqual(parseCatalog([{ id: "a", reasoning: true }, { id: "b", reasoning: false }, { id: "c", reasoning: "yes" }]).map((m) => [m.id, m.reasoning]), [
     ["a", true],
@@ -118,9 +158,10 @@ test("the catalog's reasoning flag is read and cached", (t) => {
   assert.deepEqual(cached, [{ id: "a", name: "a", contextWindow: 1000, vision: true, reasoning: true }]);
 });
 
-test("reasoning_effort is taken out of every NusaGate request, even when an old models.json asks for it", (t) => {
+test("reasoning_effort is taken out of requests to NusaGate's other models, even when an old models.json asks for it", (t) => {
   const { handlers } = load(t);
-  const send = (provider: string, payload: unknown) => handlers.before_provider_request({ type: "before_provider_request", payload }, { model: { provider } });
+  const send = (provider: string, payload: { model: string } & Record<string, unknown>) =>
+    handlers.before_provider_request({ type: "before_provider_request", payload }, { model: { provider, id: payload.model } });
   assert.deepEqual(send("nusagate", { model: "deepseek-v4.1-flash", reasoning_effort: "high", thinking: { type: "enabled" } }), {
     model: "deepseek-v4.1-flash",
     thinking: { type: "enabled" },

@@ -10,11 +10,11 @@
  * (`reasoning`); lib/model-capabilities.ts fills in what it doesn't say, and the user's
  * model-capabilities.json overrides both. Models that take images are marked "(vision)" in /model.
  *
- * Reasoning is on by default at the gateway, and NusaGate asks clients not to send
- * `reasoning_effort`: it behaves differently from model to model. So it is never sent, even
- * when an older models.json asks for it. Only DeepSeek models are registered as reasoning
- * models in pi, because only they are verified to take the `thinking` switch that pi's
- * thinking level turns on and off; for any other model that level would change nothing.
+ * Reasoning is on by default at the gateway, and the catalog doesn't say which levels a model
+ * takes. Only families checked against the gateway are registered as reasoning models in pi:
+ * DeepSeek takes the `thinking` switch, which pi's thinking level turns on and off, and GPT takes
+ * `reasoning_effort`. That field behaves differently from model to model, so no other model is
+ * ever sent it, even when an older models.json asks for it.
  * Rupiah costs stay in meter.ts, so pi's dollar cost stays zero.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -39,6 +39,16 @@ const LEFT_OUT = {
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 /** Models verified to take the gateway's `thinking` switch, so pi's thinking level works on them. */
 const THINKING_SWITCH = /^deepseek-/;
+/**
+ * Models that take `reasoning_effort`. Checked on 2026-12-26 with one puzzle per level: "max" made
+ * them think about twice as long as "low", and tool calls still worked.
+ */
+const REASONING_EFFORT = /^gpt-/;
+/**
+ * No "off": only some GPT models have one (pi's own list), and there it stops them thinking, while
+ * chats saved as "off" before GPT had levels did think.
+ */
+const EFFORT_LEVELS = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
 
 export type CatalogModel = { id: string; name: string; contextWindow: number; vision?: boolean; reasoning?: boolean };
 
@@ -105,6 +115,18 @@ export function thinkingSwitch(model: CatalogModel): boolean {
   return THINKING_SWITCH.test(model.id) && model.reasoning !== false;
 }
 
+/** A GPT model, unless the catalog says it doesn't reason at all. */
+export function takesReasoningEffort(model: Pick<CatalogModel, "id" | "reasoning">): boolean {
+  return REASONING_EFFORT.test(model.id) && model.reasoning !== false;
+}
+
+/** How pi's thinking level reaches the model, or that it doesn't. */
+function thinking(model: CatalogModel) {
+  if (thinkingSwitch(model)) return { reasoning: true, compat: { thinkingFormat: "deepseek" as const, supportsReasoningEffort: false } };
+  if (takesReasoningEffort(model)) return { reasoning: true, thinkingLevelMap: EFFORT_LEVELS, compat: { thinkingFormat: "openai" as const, supportsReasoningEffort: true } };
+  return { reasoning: false };
+}
+
 /**
  * The request body without `reasoning_effort`, for a request to NusaGate; anything else is
  * returned as it came. Null when there is nothing to change.
@@ -166,9 +188,7 @@ function register(pi: ExtensionAPI, models: CatalogModel[]): void {
       return {
         id: model.id,
         name: caps.vision ? `${model.name} (vision)` : model.name,
-        ...(thinkingSwitch(model)
-          ? { reasoning: true, compat: { thinkingFormat: "deepseek" as const, supportsReasoningEffort: false } }
-          : { reasoning: false }),
+        ...thinking(model),
         input: caps.vision ? ["text", "image"] : ["text"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: caps.contextWindow,
@@ -187,8 +207,23 @@ export default function models(pi: ExtensionAPI) {
 
   // models.json files seeded before this change still ask for reasoning_effort.
   pi.on("before_provider_request", (event, ctx) => {
-    if (ctx.model?.provider !== PROVIDER) return undefined;
+    if (ctx.model?.provider !== PROVIDER || takesReasoningEffort(ctx.model)) return undefined;
     return withoutReasoningEffort(event.payload) ?? undefined;
+  });
+
+  // pi rounds an "off" up to "low" on a GPT model. An "off" nobody chose, left by a model without
+  // levels or saved before GPT had any, goes to the level a new session starts at instead.
+  const startLevel = (model: { provider: string; id: string; reasoning?: boolean } | undefined) => {
+    if (model?.provider !== PROVIDER || !takesReasoningEffort(model)) return;
+    const { modelThinkingLevels, defaultThinkingLevel } = pi.getSettings();
+    pi.setThinkingLevel(modelThinkingLevels?.[`${PROVIDER}/${model.id}`] ?? defaultThinkingLevel ?? "medium");
+  };
+  pi.on("model_select", ({ model, previousModel }) => {
+    if (previousModel?.reasoning === false) startLevel(model);
+  });
+  pi.on("session_start", (_event, ctx) => {
+    const saved = ctx.sessionManager.getBranch().findLast((entry) => entry.type === "thinking_level_change");
+    if (saved?.type === "thinking_level_change" && saved.thinkingLevel === "off") startLevel(ctx.model);
   });
 
   pi.on("context", (event, ctx) => {
